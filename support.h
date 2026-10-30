@@ -97,3 +97,6 @@
 
 // NEC PC-FX support
 #include "support/pcfx/pcfx.h"
+
+// NES lockstep netplay
+#include "support/netplay/netplay.h"

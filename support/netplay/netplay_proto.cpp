@@ -1,0 +1,229 @@
+// netplay_proto.cpp — see netplay_proto.h
+
+#include <string.h>
+#include <strings.h>
+#include "netplay_proto.h"
+
+namespace netplay {
+
+// ---------------------------------------------------------------------------
+// Mailbox
+
+bool decode_local(uint64_t w, uint32_t frame, uint8_t session, uint8_t *joy)
+{
+	uint32_t hi = (uint32_t)(w >> 32), lo = (uint32_t)w;
+	uint32_t tag = (frame & 0xFFFF) << 16 | (uint32_t)session << 8;
+	if ((hi & 0xFFFFFF00) != tag || (lo & 0xFFFFFF00) != tag) return false;
+	if ((hi & 0xFF) != (lo & 0xFF)) return false;
+	*joy = (uint8_t)lo;
+	return true;
+}
+
+bool decode_crc(uint64_t w, uint32_t frame, uint32_t *crc)
+{
+	uint32_t hi = (uint32_t)(w >> 32), lo = (uint32_t)w;
+	uint32_t tag = frame & 0xFFFF;
+	if ((hi >> 16) != tag || (lo >> 16) != tag) return false;
+	*crc = (hi & 0xFFFF) << 16 | (lo & 0xFFFF);
+	return true;
+}
+
+Status decode_status(uint64_t w)
+{
+	Status s;
+	s.frame  = (uint32_t)(w >> 32);
+	s.state  = (uint8_t)((w >> 24) & 0x07);
+	s.error  = (uint8_t)(w >> 16);
+	s.stalls = (uint16_t)w;
+	return s;
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+
+uint32_t pack_settings(const Settings &s)
+{
+	return (uint32_t)(s.sys_type & 7)
+	     | (uint32_t)(s.ram_clear & 3) << 3
+	     | (uint32_t)(s.ppu_reset & 1) << 5
+	     | (uint32_t)(s.extra_spr & 1) << 6
+	     | (uint32_t)(s.mask_edges & 3) << 7
+	     | (uint32_t)(s.overscan & 3) << 9
+	     | (uint32_t)(s.cheats_off & 1) << 11;
+}
+
+const char *reject_text(uint8_t r)
+{
+	switch (r)
+	{
+	case REJ_OK:        return "OK";
+	case REJ_PROTOCOL:  return "Different netplay version";
+	case REJ_CORE:      return "Different NES core build";
+	case REJ_ROM:       return "Different ROM file";
+	case REJ_SAV:       return "Different save (.sav) file";
+	case REJ_SETTINGS:  return "Different core settings";
+	case REJ_RAM_CLEAR: return "Set RAM Clear to $00 or $FF";
+	case REJ_CHEATS:    return "Turn cheats off";
+	case REJ_SYSTEM:    return "Only NTSC/PAL cartridges";
+	case REJ_DELAY:     return "Delay must be 2-15";
+	case REJ_BUSY:      return "Host is busy";
+	default:          return "Rejected";
+	}
+}
+
+uint8_t check_local(const Settings &s, uint8_t rom_region, uint8_t delay)
+{
+	if (delay < 2 || delay > 15) return REJ_DELAY;
+	if (s.ram_clear != 1 && s.ram_clear != 2) return REJ_RAM_CLEAR;
+	if (!s.cheats_off) return REJ_CHEATS;
+	// System Type: 0 Auto, 1 NTSC, 2 PAL, 3 Dendy, 4 Vs.
+	if (s.sys_type == 3 || s.sys_type >= 4) return REJ_SYSTEM;
+	if (s.sys_type == 0 && rom_region >= 2) return REJ_SYSTEM;
+	return REJ_OK;
+}
+
+uint8_t rom_region_from_header(const uint8_t *hdr, size_t len, const char *ext)
+{
+	if (ext && (!strcasecmp(ext, "fds") || !strcasecmp(ext, "nsf"))) return 3;
+	if (len < 16 || memcmp(hdr, "NES\x1A", 4)) return 3;
+
+	bool nes2 = (hdr[7] & 0x0C) == 0x08;
+	uint8_t console = hdr[7] & 0x03;            // 1 = Vs. System, 2 = PlayChoice
+	if (console == 1) return 3;
+	if (!nes2) return 0;                        // iNES 1.0: core assumes NTSC
+	switch (hdr[12] & 0x03)
+	{
+	case 0:  return 0;                          // NTSC
+	case 1:  return 1;                          // PAL
+	default: return 2;                          // multi-region / Dendy
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Packets
+
+namespace {
+
+struct Writer
+{
+	uint8_t *p; size_t cap, n; bool ok;
+	void u8(uint8_t v)   { if (n + 1 > cap) { ok = false; return; } p[n++] = v; }
+	void u16(uint16_t v) { u8((uint8_t)v); u8((uint8_t)(v >> 8)); }
+	void u32(uint32_t v) { u16((uint16_t)v); u16((uint16_t)(v >> 16)); }
+	void raw(const uint8_t *s, size_t l) { for (size_t i = 0; i < l; i++) u8(s[i]); }
+};
+
+struct Reader
+{
+	const uint8_t *p; size_t len, n; bool ok;
+	uint8_t u8()   { if (n + 1 > len) { ok = false; return 0; } return p[n++]; }
+	uint16_t u16() { uint16_t a = u8(); return (uint16_t)(a | u8() << 8); }
+	uint32_t u32() { uint32_t a = u16(); return a | (uint32_t)u16() << 16; }
+	void raw(uint8_t *d, size_t l) { for (size_t i = 0; i < l; i++) d[i] = u8(); }
+};
+
+} // namespace
+
+size_t encode(const Packet &p, uint8_t *buf, size_t cap)
+{
+	Writer w{buf, cap, 0, true};
+	w.u32(PKT_MAGIC);
+	w.u8(p.type);
+	w.u8(p.session);
+
+	switch (p.type)
+	{
+	case P_HELLO:
+	case P_HELLO_ACK:
+		w.u8(p.hello.version);
+		w.raw(p.hello.core_build, 16);
+		w.raw(p.hello.rom_md5, 16);
+		w.raw(p.hello.sav_md5, 16);
+		w.u32(p.hello.settings);
+		w.u8(p.hello.delay);
+		if (p.type == P_HELLO_ACK)
+		{
+			w.u8(p.hello.accept);
+			w.u8(p.hello.reason);
+		}
+		break;
+
+	case P_START:
+		break;
+
+	case P_INPUT:
+		if (p.input.count == 0 || p.input.count > MAX_HISTORY) return 0;
+		w.u32(p.input.first_frame);
+		w.u8(p.input.count);
+		w.raw(p.input.joy, p.input.count);
+		break;
+
+	case P_CRC:
+		w.u32(p.crc.frame);
+		w.u32(p.crc.crc);
+		break;
+
+	case P_BYE:
+		w.u8(p.reason);
+		break;
+
+	default:
+		return 0;
+	}
+
+	return w.ok ? w.n : 0;
+}
+
+bool decode(const uint8_t *buf, size_t len, Packet *p)
+{
+	Reader r{buf, len, 0, true};
+	memset(p, 0, sizeof(*p));
+	if (r.u32() != PKT_MAGIC || !r.ok) return false;
+	p->type = r.u8();
+	p->session = r.u8();
+
+	switch (p->type)
+	{
+	case P_HELLO:
+	case P_HELLO_ACK:
+		p->hello.version = r.u8();
+		r.raw(p->hello.core_build, 16);
+		r.raw(p->hello.rom_md5, 16);
+		r.raw(p->hello.sav_md5, 16);
+		p->hello.settings = r.u32();
+		p->hello.delay = r.u8();
+		if (p->type == P_HELLO_ACK)
+		{
+			p->hello.accept = r.u8();
+			p->hello.reason = r.u8();
+		}
+		break;
+
+	case P_START:
+		break;
+
+	case P_INPUT:
+		p->input.first_frame = r.u32();
+		p->input.count = r.u8();
+		if (!r.ok || p->input.count == 0 || p->input.count > MAX_HISTORY) return false;
+		r.raw(p->input.joy, p->input.count);
+		break;
+
+	case P_CRC:
+		p->crc.frame = r.u32();
+		p->crc.crc = r.u32();
+		break;
+
+	case P_BYE:
+		p->reason = r.u8();
+		break;
+
+	default:
+		return false;
+	}
+
+	// trailing bytes mean a different layout: reject rather than guess
+	return r.ok && r.n == len;
+}
+
+} // namespace netplay

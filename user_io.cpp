@@ -1493,6 +1493,7 @@ void user_io_init(const char *path, const char *xml)
 	next_enet_stop();
 	sun_enet_stop();
 	hp9k_enet_stop();
+	netplay_stop();
 	sgi_enet_stop();
 
 	// we need to set the directory to where the XML file (MRA) is
@@ -1647,6 +1648,7 @@ void user_io_init(const char *path, const char *xml)
 				if (is_next()) next_enet_start();
 				// before the boot ROMs: the Sun-2's ID PROM goes in while it is held in reset
 				if (is_sun_family()) sun_enet_start();
+				netplay_start();   // NES only; reads netplay.ini
 				if (is_hp9k_family()) hp9k_enet_start();
 				if (is_sgi_family()) sgi_enet_start();
 
@@ -2873,6 +2875,7 @@ int user_io_file_tx(const char* name, unsigned char index, char opensave, char m
 
 	/* transmit the entire file using one transfer */
 	printf("Selected file %s with %u bytes to send for index %d.%d\n", name, bytes2send, index & 0x3F, index >> 6);
+	netplay_note_file(name, index);
 	if(load_addr) printf("Load to address 0x%X\n", load_addr);
 
 	// set index byte (0=bios rom, 1-n=OSD entry index)
@@ -3410,6 +3413,7 @@ void user_io_poll()
 	next_enet_poll();
 	sun_enet_poll();
 	hp9k_enet_poll();
+	netplay_poll();
 	sgi_enet_poll();
 
 	// The NeXT keeps a battery backed clock that the guest reads at
