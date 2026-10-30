@@ -40,11 +40,12 @@ uint32_t user_io_status_get(const char *opt, int)
 	return 0;
 }
 
-int user_io_file_tx(const char *name, unsigned char index, char, char, char, uint32_t)
+int user_io_file_tx(const char *name, unsigned char index, char opensave, char, char, uint32_t)
 {
 	reloads++;
-	printf("[harness] reload %s index %u\n", name, index);
-	netplay_note_file(name, index);           // like the real one: must be ignored
+	printf("[harness] reload %s index %u opensave %d\n", name, index, opensave);
+	if (!opensave) { printf("[harness] reload without opensave: .sav would not load\n"); reloads += 100; }
+	netplay_note_file(name, index, opensave);   // like the real one: must be ignored
 	return 1;
 }
 
@@ -89,7 +90,8 @@ int main(int argc, char **argv)
 
 	fpga = new FakeFpga(host ? 0 : 1);
 	netplay_start();
-	netplay_note_file("game.nes", 1);
+	netplay_note_file("palette.pal", 3, 0);    // a custom palette must not start a session
+	netplay_note_file("game.nes", 1, 1);
 
 	uint64_t t0 = now_ms();
 	while (fpga->frame < want && now_ms() - t0 < 60000)

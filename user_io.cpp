@@ -2875,7 +2875,7 @@ int user_io_file_tx(const char* name, unsigned char index, char opensave, char m
 
 	/* transmit the entire file using one transfer */
 	printf("Selected file %s with %u bytes to send for index %d.%d\n", name, bytes2send, index & 0x3F, index >> 6);
-	netplay_note_file(name, index);
+	netplay_note_file(name, index, opensave);
 	if(load_addr) printf("Load to address 0x%X\n", load_addr);
 
 	// set index byte (0=bios rom, 1-n=OSD entry index)

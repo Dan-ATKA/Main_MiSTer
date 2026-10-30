@@ -77,7 +77,8 @@ struct FakeFpga
 	void step(uint64_t now)
 	{
 		uint64_t ctrl = mb.rd(MB_CTRL);
-		bool en = ctrl & 1, run = ctrl & 2;
+		bool ok = (uint32_t)(ctrl >> 32) == CTRL_MAGIC;   // as rtl/netplay.sv
+		bool en = ok && (ctrl & 1), run = ok && (ctrl & 2);
 
 		switch (state)
 		{

@@ -49,7 +49,8 @@ uint32_t pack_settings(const Settings &s)
 	     | (uint32_t)(s.extra_spr & 1) << 6
 	     | (uint32_t)(s.mask_edges & 3) << 7
 	     | (uint32_t)(s.overscan & 3) << 9
-	     | (uint32_t)(s.cheats_off & 1) << 11;
+	     | (uint32_t)(s.cheats_off & 1) << 11
+	     | (uint32_t)(s.debug_dots & 1) << 12;
 }
 
 const char *reject_text(uint8_t r)

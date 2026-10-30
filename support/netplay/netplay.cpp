@@ -161,15 +161,15 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// Recordings (.npr): "NPR1", rom md5[16], u32 frames, joy[frames], u32 crcs, crc[crcs]
+// Recordings (.npr): "NPR2", rom md5[16], u8 delay, u32 frames, joy[frames], u32 crcs, crc[crcs]
 
 static bool save_recording(const char *path, const Recording &r, const uint8_t *md5)
 {
 	FILE *f = fopen(getFullPath(path), "wb");
 	if (!f) return false;
 	uint32_t n = (uint32_t)r.joy.size(), m = (uint32_t)r.crc.size();
-	bool ok = fwrite("NPR1", 4, 1, f) == 1 && fwrite(md5, 16, 1, f) == 1
-	       && fwrite(&n, 4, 1, f) == 1 && (!n || fwrite(r.joy.data(), n, 1, f) == 1)
+	bool ok = fwrite("NPR2", 4, 1, f) == 1 && fwrite(md5, 16, 1, f) == 1
+	       && fwrite(&r.delay, 1, 1, f) == 1 && fwrite(&n, 4, 1, f) == 1 && (!n || fwrite(r.joy.data(), n, 1, f) == 1)
 	       && fwrite(&m, 4, 1, f) == 1 && (!m || fwrite(r.crc.data(), 4 * m, 1, f) == 1);
 	fclose(f);
 	return ok;
@@ -181,7 +181,8 @@ static bool load_recording(const char *path, Recording *r, uint8_t *md5)
 	if (!f) return false;
 	char magic[4];
 	uint32_t n = 0, m = 0;
-	bool ok = fread(magic, 4, 1, f) == 1 && !memcmp(magic, "NPR1", 4) && fread(md5, 16, 1, f) == 1
+	bool ok = fread(magic, 4, 1, f) == 1 && !memcmp(magic, "NPR2", 4) && fread(md5, 16, 1, f) == 1
+	       && fread(&r->delay, 1, 1, f) == 1 && r->delay >= 2 && r->delay <= 15
 	       && fread(&n, 4, 1, f) == 1 && n < 10000000;
 	if (ok) { r->joy.resize(n); ok = !n || fread(r->joy.data(), n, 1, f) == 1; }
 	if (ok) ok = fread(&m, 4, 1, f) == 1 && m < 10000000;
@@ -202,6 +203,7 @@ static std::mutex        info_mtx;          // guards the fields below
 static LocalInfo         rom_info;
 static std::string       rom_path;
 static unsigned char     rom_index = 0;
+static char              rom_opensave = 0;
 static uint32_t          rom_seq = 0;        // bumps on every user ROM load
 
 static std::atomic<bool> reload_req { false };
@@ -252,7 +254,14 @@ static void *netplay_thread(void *)
 		if (seq != seen_rom)
 		{
 			seen_rom = seq;
-			if (s) { s->stop(now, "Netplay: new ROM"); delete s; s = nullptr; }
+			if (s)
+			{
+				s->stop(now, "Netplay: new ROM");
+				if (cfg.mode == M_RECORD && !saved && !rec.joy.empty())
+					post_message(save_recording(cfg.file, rec, md5) ? "Netplay: recording saved" : "Netplay: cannot save recording");
+				delete s;
+				s = nullptr;
+			}
 			delete udp; udp = nullptr;
 			rec = Recording();
 			saved = false;
@@ -358,10 +367,12 @@ static bool md5_file(const char *path, uint8_t out[16], uint8_t *hdr, size_t hdr
 	return true;
 }
 
-void netplay_note_file(const char *name, unsigned char index)
+void netplay_note_file(const char *name, unsigned char index, char opensave)
 {
 	if (!thread_running || own_reload || !is_nes_core()) return;
-	if ((index & 0x3F) == 0) return;                      // FDS BIOS (boot0) is not a game
+	// Only the game slot ("FS,NESFDSNSF", OSD index 1) starts a session. Index 0
+	// is boot0.rom, 2 the FDS BIOS, 3 a custom palette.
+	if ((index & 0x3F) != 1) return;
 
 	LocalInfo li {};
 	uint8_t hdr[16] = {};
@@ -385,11 +396,13 @@ void netplay_note_file(const char *name, unsigned char index)
 	li.settings.mask_edges = (uint8_t)user_io_status_get("[28:27]");
 	li.settings.overscan   = (uint8_t)user_io_status_get("[68:67]");
 	li.settings.cheats_off = (uint8_t)user_io_status_get("[20]");
+	li.settings.debug_dots = (uint8_t)user_io_status_get("[69]");
 
 	std::lock_guard<std::mutex> g(info_mtx);
 	rom_info = li;
 	rom_path = name;
 	rom_index = index;
+	rom_opensave = opensave;
 	rom_seq++;
 }
 
@@ -422,13 +435,16 @@ void netplay_poll(void)
 	{
 		std::string path;
 		unsigned char index;
+		char opensave;
 		{
 			std::lock_guard<std::mutex> g(info_mtx);
 			path = rom_path;
 			index = rom_index;
+			opensave = rom_opensave;
 		}
 		own_reload = true;                 // keep netplay_note_file from starting a new session
-		user_io_file_tx(path.c_str(), index);
+		// same opensave as the user's load, so the .sav is mounted and loaded again
+		user_io_file_tx(path.c_str(), index, opensave);
 		own_reload = false;
 		reload_done = true;                // before clearing the request, so the
 		reload_req = false;                // thread never sees both false and asks again

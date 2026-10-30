@@ -56,6 +56,7 @@ struct LocalInfo
 // Record/replay data: one controller byte and one CRC per frame.
 struct Recording
 {
+	uint8_t               delay = 0;   // input delay the recording was made with
 	std::vector<uint8_t>  joy;
 	std::vector<uint32_t> crc;
 };
