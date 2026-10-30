@@ -1,16 +1,27 @@
-# x86 tests for the netplay engine (SPEC.md T3). Needs only g++.
-#   make        build and run
+# x86 tests for the netplay engine and its MiSTer glue (SPEC.md T3). Needs g++.
+#   make        engine tests, then host+join over real UDP on localhost
 
 CXX      ?= g++
 CXXFLAGS ?= -std=gnu++14 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined
-SRC      := ../netplay_proto.cpp ../netplay_session.cpp test_netplay.cpp
+ROOT     := ../../..
+ENGINE   := ../netplay_proto.cpp ../netplay_session.cpp
+HDRS     := ../netplay_proto.h ../netplay_session.h fake_fpga.h
 
 .PHONY: test clean
-test: test_netplay
+test: test_netplay udp_harness
 	./test_netplay
+	./run_udp_test.sh
 
-test_netplay: $(SRC) ../netplay_proto.h ../netplay_session.h
-	$(CXX) $(CXXFLAGS) -o $@ $(SRC)
+test_netplay: $(ENGINE) test_netplay.cpp $(HDRS)
+	$(CXX) $(CXXFLAGS) -o $@ $(ENGINE) test_netplay.cpp
+
+# The real netplay.cpp, with MiSTer functions stubbed in udp_harness.cpp.
+md5.o: $(ROOT)/lib/md5/md5.c
+	$(CC) -O1 -g -fsanitize=address,undefined -c -o $@ $<
+
+udp_harness: $(ENGINE) ../netplay.cpp ../netplay.h udp_harness.cpp $(HDRS) md5.o
+	$(CXX) $(CXXFLAGS) -Wno-psabi -D_FILE_OFFSET_BITS=64 -I$(ROOT) -I$(ROOT)/lib/md5 \
+	  -o $@ $(ENGINE) ../netplay.cpp udp_harness.cpp md5.o -lpthread
 
 clean:
-	rm -f test_netplay
+	rm -f test_netplay udp_harness md5.o
