@@ -16,6 +16,7 @@
 #include "menu.h"
 #include "shmem.h"
 #include "offload.h"
+#include "support/netplay/netplay.h"
 
 #include "fpga_base_addr_ac5.h"
 #include "fpga_manager.h"
@@ -619,6 +620,9 @@ char *getappname()
 
 void app_restart(const char *path, const char *xml, const char *exe)
 {
+	// Before this process exits: stopping the netplay thread is what saves a
+	// recording (mode=record), so leaving the core by loading another one keeps it.
+	netplay_stop();
 	sync();
 	fpga_core_reset(1);
 
