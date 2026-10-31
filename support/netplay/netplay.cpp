@@ -471,5 +471,17 @@ void netplay_poll(void)
 	{
 		printf("%s\n", text);
 		Info(text, 3000);
+		// Same text in a file, so a test run can be checked without looking at the TV.
+		std::string log = getFullPath("netplay");
+		mkdir(log.c_str(), 0777);
+		log += "/netplay.log";
+		if (FILE *f = fopen(log.c_str(), "a"))
+		{
+			time_t t = time(nullptr);
+			char ts[32];
+			strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", localtime(&t));
+			fprintf(f, "%s %s\n", ts, text);
+			fclose(f);
+		}
 	}
 }
