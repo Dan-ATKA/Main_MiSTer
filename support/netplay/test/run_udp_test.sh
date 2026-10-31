@@ -20,10 +20,10 @@ echo "host: $h"
 echo "join: $j"
 hd=${h##*digest=}; jd=${j##*digest=}
 if [ $hr -eq 0 ] && [ $jr -eq 0 ] && [ -n "$hd" ] && [ "$hd" = "$jd" ]; then
-	echo "PASS udp"
+	echo "PASS udp${NP_OSD:+ (OSD mode)}"
 	rm -rf "$tmp"
 	exit 0
 fi
-echo "FAIL udp (logs in $tmp)"
+echo "FAIL udp${NP_OSD:+ (OSD mode)} (logs in $tmp)"
 tail -20 "$tmp/host.log" "$tmp/join.log"
 exit 1

@@ -33,8 +33,11 @@ char *user_io_get_confstr(int index)
 	return index == 0 ? a : index == 1 ? b : nullptr;
 }
 
+static uint32_t osd_netplay = 0;            // [89:88]: 0 = netplay.ini, 2 Host, 3 Join
+
 uint32_t user_io_status_get(const char *opt, int)
 {
+	if (!strcmp(opt, "[89:88]")) return osd_netplay;
 	if (!strcmp(opt, "[66:65]")) return 1;   // RAM Clear $00
 	if (!strcmp(opt, "[20]")) return 1;      // cheats off
 	return 0;
@@ -75,11 +78,14 @@ int main(int argc, char **argv)
 	if (argc != 4) { fprintf(stderr, "usage: udp_harness <host|join> <workdir> <frames>\n"); return 2; }
 	bool host = !strcmp(argv[1], "host");
 	workdir = argv[2];
+	// NP_OSD=1: netplay.ini says mode=off, the OSD "Netplay" option picks host/join
+	bool osd = getenv("NP_OSD") != nullptr;
+	if (osd) osd_netplay = host ? 2 : 3;
 	uint32_t want = (uint32_t)atoi(argv[3]);
 
 	FILE *f = fopen(getFullPath("netplay.ini"), "w");
 	fprintf(f, "; test\n[netplay]\nmode = %s ; comment\npeer=%s\nport=47845\ndelay=3\n",
-	        host ? "host" : "join", host ? "" : "127.0.0.1");
+	        osd ? "off" : host ? "host" : "join", host ? "" : "127.0.0.1");
 	fclose(f);
 
 	f = fopen(getFullPath("game.nes"), "wb");               // same bytes on both sides

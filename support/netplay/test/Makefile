@@ -11,6 +11,7 @@ HDRS     := ../netplay_proto.h ../netplay_session.h fake_fpga.h
 test: test_netplay udp_harness
 	./test_netplay
 	./run_udp_test.sh
+	NP_OSD=1 ./run_udp_test.sh
 
 test_netplay: $(ENGINE) test_netplay.cpp $(HDRS)
 	$(CXX) $(CXXFLAGS) -o $@ $(ENGINE) test_netplay.cpp
