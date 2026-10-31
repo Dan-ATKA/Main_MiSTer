@@ -49,7 +49,6 @@ uint32_t pack_settings(const Settings &s)
 	     | (uint32_t)(s.extra_spr & 1) << 6
 	     | (uint32_t)(s.mask_edges & 3) << 7
 	     | (uint32_t)(s.overscan & 3) << 9
-	     | (uint32_t)(s.cheats_off & 1) << 11
 	     | (uint32_t)(s.debug_dots & 1) << 12;
 }
 
@@ -76,7 +75,6 @@ uint8_t check_local(const Settings &s, uint8_t rom_region, uint8_t delay)
 {
 	if (delay < 2 || delay > 15) return REJ_DELAY;
 	if (s.ram_clear != 1 && s.ram_clear != 2) return REJ_RAM_CLEAR;
-	if (!s.cheats_off) return REJ_CHEATS;
 	// System Type: 0 Auto, 1 NTSC, 2 PAL, 3 Dendy, 4 Vs.
 	if (s.sys_type == 3 || s.sys_type >= 4) return REJ_SYSTEM;
 	if (s.sys_type == 0 && rom_region >= 2) return REJ_SYSTEM;

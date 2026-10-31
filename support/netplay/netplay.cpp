@@ -307,10 +307,13 @@ static void *netplay_thread(void *)
 			if (reload_done.exchange(false)) s->reload_done(now);
 			if (s->msg_seq() != seen_msg) { seen_msg = s->msg_seq(); post_message(s->message()); }
 
+			// Only a recording that has frames: a session refused at the start
+			// would overwrite the last good file, and hide the reason on the OSD.
 			if (cfg.mode == M_RECORD && s->phase() == PH_DONE && !saved)
 			{
 				saved = true;
-				post_message(save_recording(cfg.file, rec, md5) ? "Netplay: recording saved" : "Netplay: cannot save recording");
+				if (!rec.joy.empty())
+					post_message(save_recording(cfg.file, rec, md5) ? "Netplay: recording saved" : "Netplay: cannot save recording");
 			}
 		}
 
@@ -320,7 +323,7 @@ static void *netplay_thread(void *)
 	if (s)
 	{
 		s->stop(now_ms(), "Netplay: stopped");
-		if (cfg.mode == M_RECORD && !saved) save_recording(cfg.file, rec, md5);
+		if (cfg.mode == M_RECORD && !saved && !rec.joy.empty()) save_recording(cfg.file, rec, md5);
 		delete s;
 	}
 	delete udp;

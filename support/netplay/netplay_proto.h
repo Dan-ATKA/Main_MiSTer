@@ -75,7 +75,8 @@ struct Settings
 	uint8_t extra_spr;     // status [25]
 	uint8_t mask_edges;    // status [28:27]
 	uint8_t overscan;      // status [68:67]
-	uint8_t cheats_off;    // status [20], 1 = off
+	uint8_t cheats_off;    // status [20], 1 = off. Not checked: the core forces cheats off while netplay is active,
+	                       // and the option is hidden (left at On) when the game has no cheat file
 	uint8_t debug_dots;    // status [69], changes the picture
 };
 
@@ -91,7 +92,7 @@ enum Reject : uint8_t
 	REJ_SAV,           // different battery save
 	REJ_SETTINGS,      // different OSD settings
 	REJ_RAM_CLEAR,     // RAM Clear must be $00 or $FF
-	REJ_CHEATS,        // cheats must be off
+	REJ_CHEATS,        // no longer sent (kept so the values stay the same)
 	REJ_SYSTEM,        // Dendy, Vs. System, FDS and NSF are not supported in v1
 	REJ_DELAY,         // delay outside 2..15
 	REJ_BUSY,          // host already has a peer

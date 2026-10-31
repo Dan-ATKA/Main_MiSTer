@@ -197,7 +197,9 @@ static void test_settings()
 	CHECK(check_local(s, 0, 16) == REJ_DELAY);
 	s.ram_clear = 0; CHECK(check_local(s, 0, 3) == REJ_RAM_CLEAR);
 	s.ram_clear = 3; CHECK(check_local(s, 0, 3) == REJ_RAM_CLEAR);
-	s.ram_clear = 2; s.cheats_off = 0; CHECK(check_local(s, 0, 3) == REJ_CHEATS);
+	// cheats are forced off by the core; the hidden OSD option (status[20]=0) must not refuse
+	s.ram_clear = 2; s.cheats_off = 0; CHECK(check_local(s, 0, 3) == REJ_OK);
+	{ Settings a = s, b = s; a.cheats_off = 0; b.cheats_off = 1; CHECK(pack_settings(a) == pack_settings(b)); }
 	s.cheats_off = 1; s.sys_type = 3; CHECK(check_local(s, 0, 3) == REJ_SYSTEM);
 	s.sys_type = 4; CHECK(check_local(s, 0, 3) == REJ_SYSTEM);
 	s.sys_type = 0; CHECK(check_local(s, 2, 3) == REJ_SYSTEM);
