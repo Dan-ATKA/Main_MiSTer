@@ -221,6 +221,7 @@ static void test_settings()
 	uint8_t h[16] = {'N', 'E', 'S', 0x1A};
 	CHECK(rom_region_from_header(h, 16, "nes") == 0);
 	h[7] = 0x08; h[12] = 1; CHECK(rom_region_from_header(h, 16, "nes") == 1);
+	h[12] = 2; CHECK(rom_region_from_header(h, 16, "nes") == 0);   // multi-region, e.g. SMB (World): NTSC like the core
 	h[12] = 3; CHECK(rom_region_from_header(h, 16, "nes") == 2);
 	h[7] = 0x09; CHECK(rom_region_from_header(h, 16, "nes") == 3);
 	CHECK(rom_region_from_header(h, 16, "FDS") == 3);

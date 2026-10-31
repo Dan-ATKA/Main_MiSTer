@@ -95,7 +95,8 @@ uint8_t rom_region_from_header(const uint8_t *hdr, size_t len, const char *ext)
 	{
 	case 0:  return 0;                          // NTSC
 	case 1:  return 1;                          // PAL
-	default: return 2;                          // multi-region / Dendy
+	case 2:  return 0;                          // multi-region: the core's Auto runs it as NTSC (NES.sv)
+	default: return 2;                          // Dendy
 	}
 }
 
