@@ -106,6 +106,10 @@ uint8_t check_local(const Settings &s, uint8_t rom_region, uint8_t delay);
 // rom_region from the iNES header: 0 NTSC, 1 PAL, 2 Dendy/multi, 3 Vs. or not iNES.
 uint8_t rom_region_from_header(const uint8_t *hdr, size_t len, const char *ext);
 
+// Recording file for record/replay: the ini's file= if set, otherwise one file
+// per game, "netplay/<ROM file name>.npr" (relative to /media/fat).
+void recording_path(char *out, size_t cap, const char *file, const char *rom);
+
 // ---------------------------------------------------------------------------
 // UDP packets (all little endian)
 

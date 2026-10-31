@@ -13,6 +13,7 @@
 #include <time.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <pthread.h>
 #include <netdb.h>
 #include <arpa/inet.h>
@@ -44,7 +45,7 @@ struct Config
 	char     peer[128] = {};
 	uint16_t port = 7845;
 	uint8_t  delay = 2;
-	char     file[512] = "netplay/rec.npr";
+	char     file[512] = "";              // empty: one file per game, see recording_path()
 };
 
 static bool load_config(Config *c)
@@ -165,6 +166,11 @@ private:
 
 static bool save_recording(const char *path, const Recording &r, const uint8_t *md5)
 {
+	// the folder may not exist yet (first recording)
+	std::string dir = getFullPath(path);
+	size_t slash = dir.rfind('/');
+	if (slash != std::string::npos && slash > 0) { dir.resize(slash); mkdir(dir.c_str(), 0777); }
+
 	FILE *f = fopen(getFullPath(path), "wb");
 	if (!f) return false;
 	uint32_t n = (uint32_t)r.joy.size(), m = (uint32_t)r.crc.size();
@@ -238,6 +244,7 @@ static void *netplay_thread(void *)
 	Udp      *udp = nullptr;
 	Recording rec;
 	uint8_t   md5[16] = {};
+	char      rec_path[512] = "";   // this session's recording file
 	uint32_t  seen_rom = 0, seen_msg = 0;
 	bool      saved = false;
 
@@ -258,7 +265,7 @@ static void *netplay_thread(void *)
 			{
 				s->stop(now, "Netplay: new ROM");
 				if (cfg.mode == M_RECORD && !saved && !rec.joy.empty())
-					post_message(save_recording(cfg.file, rec, md5) ? "Netplay: recording saved" : "Netplay: cannot save recording");
+					post_message(save_recording(rec_path, rec, md5) ? "Netplay: recording saved" : "Netplay: cannot save recording");
 				delete s;
 				s = nullptr;
 			}
@@ -272,6 +279,7 @@ static void *netplay_thread(void *)
 			{
 				std::lock_guard<std::mutex> g(info_mtx);
 				li = rom_info;
+				recording_path(rec_path, sizeof(rec_path), cfg.file, rom_path.c_str());
 			}
 			memcpy(md5, li.rom_md5, 16);
 
@@ -288,7 +296,7 @@ static void *netplay_thread(void *)
 			else if (cfg.mode == M_REPLAY)
 			{
 				uint8_t rmd5[16];
-				if (!load_recording(cfg.file, &rec, rmd5)) { post_message("Netplay: cannot read recording"); ok = false; }
+				if (!load_recording(rec_path, &rec, rmd5)) { post_message("Netplay: cannot read recording"); ok = false; }
 				else if (memcmp(rmd5, li.rom_md5, 16)) { post_message("Netplay: recording is for another ROM"); ok = false; }
 			}
 
@@ -313,7 +321,7 @@ static void *netplay_thread(void *)
 			{
 				saved = true;
 				if (!rec.joy.empty())
-					post_message(save_recording(cfg.file, rec, md5) ? "Netplay: recording saved" : "Netplay: cannot save recording");
+					post_message(save_recording(rec_path, rec, md5) ? "Netplay: recording saved" : "Netplay: cannot save recording");
 			}
 		}
 
@@ -323,7 +331,7 @@ static void *netplay_thread(void *)
 	if (s)
 	{
 		s->stop(now_ms(), "Netplay: stopped");
-		if (cfg.mode == M_RECORD && !saved && !rec.joy.empty()) save_recording(cfg.file, rec, md5);
+		if (cfg.mode == M_RECORD && !saved && !rec.joy.empty()) save_recording(rec_path, rec, md5);
 		delete s;
 	}
 	delete udp;

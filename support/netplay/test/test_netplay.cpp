@@ -201,6 +201,19 @@ static void test_settings()
 	s.ram_clear = 2; s.cheats_off = 0; CHECK(check_local(s, 0, 3) == REJ_OK);
 	{ Settings a = s, b = s; a.cheats_off = 0; b.cheats_off = 1; CHECK(pack_settings(a) == pack_settings(b)); }
 	s.cheats_off = 1; s.sys_type = 3; CHECK(check_local(s, 0, 3) == REJ_SYSTEM);
+	{
+		char p[512];
+		recording_path(p, sizeof(p), "", "../usb0/games/NES/Gun.Smoke (USA) (Co-op).nes");
+		CHECK(!strcmp(p, "netplay/Gun.Smoke (USA) (Co-op).npr"));
+		recording_path(p, sizeof(p), nullptr, "games/NES/v1.2.nes");      // only the last dot
+		CHECK(!strcmp(p, "netplay/v1.2.npr"));
+		recording_path(p, sizeof(p), "", "noext");
+		CHECK(!strcmp(p, "netplay/noext.npr"));
+		recording_path(p, sizeof(p), "", "");
+		CHECK(!strcmp(p, "netplay/rec.npr"));
+		recording_path(p, sizeof(p), "netplay/mine.npr", "games/NES/x.nes"); // file= wins
+		CHECK(!strcmp(p, "netplay/mine.npr"));
+	}
 	s.sys_type = 4; CHECK(check_local(s, 0, 3) == REJ_SYSTEM);
 	s.sys_type = 0; CHECK(check_local(s, 2, 3) == REJ_SYSTEM);
 	s.sys_type = 2; CHECK(check_local(s, 2, 3) == REJ_OK);      // forced PAL is fine

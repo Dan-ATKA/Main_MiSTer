@@ -1,5 +1,6 @@
 // netplay_proto.cpp — see netplay_proto.h
 
+#include <stdio.h>
 #include <string.h>
 #include <strings.h>
 #include "netplay_proto.h"
@@ -96,6 +97,17 @@ uint8_t rom_region_from_header(const uint8_t *hdr, size_t len, const char *ext)
 	case 1:  return 1;                          // PAL
 	default: return 2;                          // multi-region / Dendy
 	}
+}
+
+void recording_path(char *out, size_t cap, const char *file, const char *rom)
+{
+	if (file && *file) { snprintf(out, cap, "%s", file); return; }
+	const char *base = rom ? strrchr(rom, '/') : nullptr;
+	base = base ? base + 1 : (rom ? rom : "");
+	const char *dot = strrchr(base, '.');
+	int len = dot && dot != base ? (int)(dot - base) : (int)strlen(base);
+	if (!len) { snprintf(out, cap, "netplay/rec.npr"); return; }
+	snprintf(out, cap, "netplay/%.*s.npr", len, base);
 }
 
 // ---------------------------------------------------------------------------
