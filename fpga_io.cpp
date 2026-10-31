@@ -426,6 +426,9 @@ static int make_env(const char *name, const char *cfg)
 
 int fpga_load_rbf(const char *name, const char *cfg, const char *xml)
 {
+	// Before the FPGA is reprogrammed: the netplay thread writes the DDR3
+	// mailbox, which the next core may use for its own data.
+	netplay_stop();
 	OsdDisable();
 	static char path[1024];
 	int ret = 0;
