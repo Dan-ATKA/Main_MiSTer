@@ -8,6 +8,7 @@
 // run_udp_test.sh starts a host and a join and compares the digests.
 
 #include <stdio.h>
+#include <dirent.h>
 #include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
@@ -99,26 +100,45 @@ int main(int argc, char **argv)
 	if (osd) osd_netplay = host ? 2 : 3;
 	uint32_t want = (uint32_t)atoi(argv[3]);
 
-	// NP_SERVER=host:port key: both sides meet in a room on a netplay-server and
-	// load the game it hands out (into games/NES/_Netplay server)
+	// NP_SERVER=host:port key: a netplay-server lobby. The host loads a game the
+	// server hands out (games/NES/_Netplay/Server games); the join picks the
+	// host's room in games/NES/_Netplay/Rooms with mode=off in netplay.ini, or
+	// with NP_AUTOJOIN loads the same game in Join mode (oldest room with it).
+	// NP_DIRECT=no: no hole punching, everything through the server.
 	const char *server = getenv("NP_SERVER");
 	const char *key = getenv("NP_KEY");
+	bool autojoin = getenv("NP_AUTOJOIN") != nullptr;
 	FILE *f = fopen(getFullPath("netplay.ini"), "w");
+	const char *mode = osd ? "off" : host ? "host" : (server && !autojoin) ? "off" : "join";
 	fprintf(f, "; test\n[netplay]\nmode = %s ; comment\npeer=%s\nport=47845\ndelay=3\n",
-	        osd ? "off" : host ? "host" : "join", host || server ? "" : "127.0.0.1");
-	if (server) fprintf(f, "server=%s\nroom=test room\nkey=%s\n", server, key ? key : "");
+	        mode, host || server ? "" : "127.0.0.1");
+	if (server)
+		fprintf(f, "server=%s\nkey=%s\nname=%s\ndirect=%s\n", server, key ? key : "",
+		        host ? "P\xc3\xa4r/../Host" : "Join\tor", getenv("NP_DIRECT") ? getenv("NP_DIRECT") : "yes");
 	fclose(f);
 
-	const char *game = "game.nes";
+	std::string game = "game.nes";
 	if (server)
 	{
 		std::string d = getFullPath("games");
 		mkdir(d.c_str(), 0755);
 		d += "/NES";
 		mkdir(d.c_str(), 0755);
-		game = "games/NES/_Netplay server/game.nes";
+		game = "games/NES/_Netplay/Server games/game.nes";
+		// NP_SAV: the same battery save on both sides, under the game's name. A
+		// join from Rooms must look for it there too, or the host refuses it.
+		if (getenv("NP_SAV"))
+		{
+			std::string sv = getFullPath("saves");
+			mkdir(sv.c_str(), 0755);
+			sv += "/NES";
+			mkdir(sv.c_str(), 0755);
+			FILE *s = fopen((sv + "/game.sav").c_str(), "wb");
+			for (int i = 0; i < 8192; i++) fputc((i * 13) & 0xFF, s);
+			fclose(s);
+		}
 	}
-	else make_rom(getFullPath(game));
+	else make_rom(getFullPath(game.c_str()));
 
 	fpga = new FakeFpga(host ? 0 : 1);
 	netplay_start();
@@ -126,12 +146,43 @@ int main(int argc, char **argv)
 	{
 		uint64_t t = now_ms();
 		struct stat st;
-		while (stat(getFullPath(game), &st) && now_ms() - t < 10000) { netplay_poll(); usleep(10000); }
-		if (stat(getFullPath(game), &st)) { printf("[harness] no game from the server\n"); return 1; }
+		while (stat(getFullPath(game.c_str()), &st) && now_ms() - t < 10000) { netplay_poll(); usleep(10000); }
+		if (stat(getFullPath(game.c_str()), &st)) { printf("[harness] no game from the server\n"); return 1; }
 		netplay_poll();
 	}
+	if (server && !host && !autojoin)          // pick the host's room
+	{
+		std::string rooms = std::string(getFullPath("games/NES/_Netplay/Rooms"));
+		std::string pick;
+		for (uint64_t t = now_ms(); pick.empty() && now_ms() - t < 15000; usleep(10000))
+		{
+			netplay_poll();
+			// Rooms/<name> - <game>/<game>.nes
+			if (DIR *d = opendir(rooms.c_str()))
+			{
+				while (dirent *e = readdir(d))
+				{
+					if (e->d_name[0] == '.') continue;
+					std::string sub = rooms + "/" + e->d_name;
+					if (DIR *g = opendir(sub.c_str()))
+					{
+						while (dirent *x = readdir(g))
+						{
+							size_t l = strlen(x->d_name);
+							if (l > 4 && !strcmp(x->d_name + l - 4, ".nes")) pick = std::string(e->d_name) + "/" + x->d_name;
+						}
+						closedir(g);
+					}
+				}
+				closedir(d);
+			}
+		}
+		if (pick.empty()) { printf("[harness] no room in the lobby\n"); return 1; }
+		printf("[harness] room file: %s\n", pick.c_str());
+		game = "games/NES/_Netplay/Rooms/" + pick;
+	}
 	netplay_note_file("palette.pal", 3, 0);    // a custom palette must not start a session
-	netplay_note_file(game, 1, 1);
+	netplay_note_file(game.c_str(), 1, 1);
 
 	uint64_t t0 = now_ms();
 	while (fpga->frame < want && now_ms() - t0 < 60000)

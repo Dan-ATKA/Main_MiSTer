@@ -31,11 +31,30 @@ h=$(grep RESULT "$tmp/host.log"); j=$(grep RESULT "$tmp/join.log")
 echo "host: $h"
 echo "join: $j"
 hd=${h##*digest=}; jd=${j##*digest=}
-if [ $hr -eq 0 ] && [ $jr -eq 0 ] && [ -n "$hd" ] && [ "$hd" = "$jd" ]; then
-	echo "PASS udp${NP_OSD:+ (OSD mode)}${NP_SERVER_BIN:+ (server)}"
+label="udp${NP_OSD:+ (OSD mode)}${NP_SERVER_BIN:+ (server${NP_AUTOJOIN:+, Join same game}${NP_DIRECT:+, direct=$NP_DIRECT}${NP_SAV:+, .sav})}"
+ok=0
+[ $hr -eq 0 ] && [ $jr -eq 0 ] && [ -n "$hd" ] && [ "$hd" = "$jd" ] && ok=1
+# through a server: the path the session took, and the names
+if [ $ok -eq 1 ] && [ -n "${NP_SERVER_BIN:-}" ]; then
+	for side in host join; do
+		if [ "${NP_DIRECT:-yes}" = no ]; then
+			grep -q "playing with .*through the server" "$tmp/$side.log" || { echo "$side: not through the server"; ok=0; }
+			grep -q "direct connection" "$tmp/$side.log" && { echo "$side: went direct with direct=no"; ok=0; }
+		else
+			grep -q "playing with .*direct" "$tmp/$side.log" || { echo "$side: no direct connection"; ok=0; }
+		fi
+	done
+	grep -q "playing with Joinor" "$tmp/host.log" || { echo "host: name of join missing"; ok=0; }
+	grep -q "playing with Par..Host" "$tmp/join.log" || { echo "join: name of host missing"; ok=0; }
+	if [ -z "${NP_AUTOJOIN:-}" ]; then
+		grep -q "room file: Par..Host - game/game.nes" "$tmp/join.log" || { echo "join: room file name"; ok=0; }
+	fi
+fi
+if [ $ok -eq 1 ]; then
+	echo "PASS $label"
 	rm -rf "$tmp"
 	exit 0
 fi
-echo "FAIL udp${NP_OSD:+ (OSD mode)}${NP_SERVER_BIN:+ (server)} (logs in $tmp)"
+echo "FAIL $label (logs in $tmp)"
 tail -20 "$tmp/host.log" "$tmp/join.log" ${NP_SERVER_BIN:+"$tmp/server.log"}
 exit 1
