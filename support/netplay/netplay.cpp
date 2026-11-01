@@ -14,6 +14,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/mount.h>
+#include <poll.h>
+#include <map>
 #include <pthread.h>
 #include <netdb.h>
 #include <arpa/inet.h>
@@ -46,6 +49,9 @@ struct Config
 	uint16_t port = 7845;
 	uint8_t  delay = 2;
 	char     file[512] = "";              // empty: one file per game, see recording_path()
+	char     server[128] = {};            // netplay-server "host[:port]": rooms, relay, games
+	char     room[64] = "mister";
+	char     key[64] = {};
 };
 
 static bool load_config(Config *c)
@@ -84,9 +90,23 @@ static bool load_config(Config *c)
 		else if (!strcasecmp(k, "port"))  c->port = (uint16_t)strtoul(v, nullptr, 10);
 		else if (!strcasecmp(k, "delay")) c->delay = (uint8_t)strtoul(v, nullptr, 10);
 		else if (!strcasecmp(k, "file"))  snprintf(c->file, sizeof(c->file), "%s", v);
+		else if (!strcasecmp(k, "server")) snprintf(c->server, sizeof(c->server), "%s", v);
+		else if (!strcasecmp(k, "room") && *v) snprintf(c->room, sizeof(c->room), "%s", v);
+		else if (!strcasecmp(k, "key"))   snprintf(c->key, sizeof(c->key), "%s", v);
 	}
 	fclose(f);
+	for (char *t = c->room; *t; t++) if (*t == ' ') *t = '_';   // one word on the wire
+	for (char *t = c->key; *t; t++) if (*t == ' ') *t = '_';
 	return true;
+}
+
+// "host:port" or "host" -> host, port
+static void split_hostport(const char *in, uint16_t def, char *host, size_t cap, uint16_t *port)
+{
+	snprintf(host, cap, "%s", in);
+	*port = def;
+	char *c = strrchr(host, ':');
+	if (c) { *c = 0; *port = (uint16_t)strtoul(c + 1, nullptr, 10); if (!*port) *port = def; }
 }
 
 // ---------------------------------------------------------------------------
@@ -123,6 +143,43 @@ public:
 		return true;
 	}
 
+	// Through a netplay-server: both sides send only to the server, which pairs
+	// host and join of a room and relays the session packets unchanged.
+	bool open_server(const char *server, uint16_t def_port, const char *key, const char *room, bool host)
+	{
+		fd_ = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+		if (fd_ < 0) return false;
+		sockaddr_in a {};
+		a.sin_family = AF_INET;
+		a.sin_addr.s_addr = htonl(INADDR_ANY);
+		if (bind(fd_, (sockaddr *)&a, sizeof(a)) < 0) return false;
+
+		char h[128];
+		uint16_t port;
+		split_hostport(server, def_port, h, sizeof(h), &port);
+		addrinfo hints {}, *res = nullptr;
+		hints.ai_family = AF_INET;
+		hints.ai_socktype = SOCK_DGRAM;
+		char ps[8];
+		snprintf(ps, sizeof(ps), "%u", port);
+		if (getaddrinfo(h, ps, &hints, &res) || !res) return false;
+		memcpy(&peer_, res->ai_addr, sizeof(peer_));
+		freeaddrinfo(res);
+		have_peer_ = locked_ = server_ = true;
+		snprintf(room_, sizeof(room_), "%s", room);
+		snprintf(reg_, sizeof(reg_), "NPS1 REG %s %s %s", *key ? key : "-", room, host ? "host" : "join");
+		register_now();
+		return true;
+	}
+
+	// A message for the OSD, once per change (server replies)
+	const char *take_notice()
+	{
+		if (notice_seq_ == notice_shown_) return nullptr;
+		notice_shown_ = notice_seq_;
+		return notice_;
+	}
+
 	~Udp() override { if (fd_ >= 0) close(fd_); }
 
 	void send(const uint8_t *buf, size_t len) override
@@ -133,12 +190,21 @@ public:
 
 	int recv(uint8_t *buf, size_t cap) override
 	{
+		// registration until the server answers, then a keepalive for the room
+		// and the NAT mapping
+		if (server_ && now_ms() - t_reg_ >= (registered_ ? 3000u : 1000u)) register_now();
 		for (;;)
 		{
 			sockaddr_in from {};
 			socklen_t fl = sizeof(from);
 			ssize_t n = recvfrom(fd_, buf, cap, MSG_DONTWAIT, (sockaddr *)&from, &fl);
 			if (n < 0) return -1;
+			if (server_ && n >= 5 && !memcmp(buf, "NPS1 ", 5))
+			{
+				if (from.sin_addr.s_addr == peer_.sin_addr.s_addr && from.sin_port == peer_.sin_port)
+					server_reply((const char *)buf, (size_t)n);
+				continue;
+			}
 			if (locked_)
 			{
 				// ignore everyone but the peer once a session is agreed
@@ -156,9 +222,49 @@ public:
 	void lock_peer() override { if (have_peer_) locked_ = true; }
 
 private:
+	static uint64_t now_ms()
+	{
+		timespec ts;
+		clock_gettime(CLOCK_MONOTONIC, &ts);
+		return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+	}
+
+	void register_now()
+	{
+		t_reg_ = now_ms();
+		sendto(fd_, reg_, strlen(reg_), 0, (sockaddr *)&peer_, sizeof(peer_));
+	}
+
+	void server_reply(const char *b, size_t n)
+	{
+		char r[96];
+		snprintf(r, sizeof(r), "%.*s", (int)(n < sizeof(r) - 1 ? n : sizeof(r) - 1), b);
+		char text[96];
+		if (!strncmp(r, "NPS1 OK", 7))
+		{
+			if (registered_) return;
+			registered_ = true;
+			snprintf(text, sizeof(text), "Netplay: server, room %s", room_);
+		}
+		else if (!strncmp(r, "NPS1 ERR ", 9))
+		{
+			registered_ = false;
+			snprintf(text, sizeof(text), "Netplay: server: %.70s", r + 9);
+		}
+		else return;
+		if (!strcmp(text, notice_)) return;
+		snprintf(notice_, sizeof(notice_), "%s", text);
+		notice_seq_++;
+	}
+
 	int fd_ = -1;
 	sockaddr_in peer_ {};
 	bool have_peer_ = false, locked_ = false;
+	bool server_ = false, registered_ = false;
+	uint64_t t_reg_ = 0;
+	char reg_[200] = {}, room_[64] = {};
+	char notice_[96] = {};
+	uint32_t notice_seq_ = 0, notice_shown_ = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -288,10 +394,19 @@ static void *netplay_thread(void *)
 			memcpy(md5, li.rom_md5, 16);
 
 			bool ok = mode != M_OFF;      // OSD "Off": no session for this ROM
-			if (mode == M_JOIN && !cfg.peer[0])
+			if (mode == M_JOIN && !cfg.peer[0] && !cfg.server[0])
 			{
-				post_message("Netplay: Join needs peer= in netplay.ini");
+				post_message("Netplay: Join needs peer= or server= in netplay.ini");
 				ok = false;
+			}
+			else if ((mode == M_HOST || mode == M_JOIN) && cfg.server[0])
+			{
+				udp = new Udp();
+				if (!udp->open_server(cfg.server, cfg.port, cfg.key, cfg.room, mode == M_HOST))
+				{
+					post_message("Netplay: cannot reach server (check server=)");
+					ok = false;
+				}
 			}
 			else if (mode == M_HOST || mode == M_JOIN)
 			{
@@ -323,6 +438,8 @@ static void *netplay_thread(void *)
 			if (s->reload_requested() && !reload_req && !reload_done) reload_req = true;
 			if (reload_done.exchange(false)) s->reload_done(now);
 			if (s->msg_seq() != seen_msg) { seen_msg = s->msg_seq(); post_message(s->message()); }
+			if (udp)
+				if (const char *n = udp->take_notice()) post_message(n);
 
 			// Only a recording that has frames: a session refused at the start
 			// would overwrite the last good file, and hide the reason on the OSD.
@@ -351,6 +468,180 @@ static void *netplay_thread(void *)
 
 // ---------------------------------------------------------------------------
 // Main-thread side
+
+// ---------------------------------------------------------------------------
+// Games from the server: its roms folder is copied into a RAM folder (tmpfs)
+// inside the NES games folder, "_Netplay server", so the OSD file browser shows
+// them and nothing is written to the SD card. Its catalog (versions everyone
+// brings themselves) is kept in memory to warn about a different version.
+
+static std::string        srv_dir;            // the RAM folder
+static bool               srv_mounted = false;
+static pthread_t          dl_thread;
+static bool               dl_running = false;
+static std::atomic<bool>  dl_quit { false };
+static std::mutex         cat_mtx;
+static std::map<std::string, std::string> catalog;   // md5 hex -> name
+
+static std::string url_enc(const char *in)
+{
+	std::string out;
+	for (const unsigned char *p = (const unsigned char *)in; *p; p++)
+	{
+		if (isalnum(*p) || strchr("-_.~", *p)) out += (char)*p;
+		else { char h[4]; snprintf(h, sizeof(h), "%%%02X", *p); out += h; }
+	}
+	return out;
+}
+
+static std::string md5_hex(const uint8_t *d)
+{
+	char h[33];
+	for (int i = 0; i < 16; i++) snprintf(h + 2 * i, 3, "%02x", d[i]);
+	return h;
+}
+
+// Blocking HTTP/1.0 GET to the server's TCP port; 5 s timeouts. Body in *out.
+static bool http_get(const std::string &path, std::string *out, size_t limit)
+{
+	char h[128];
+	uint16_t port;
+	split_hostport(cfg.server, cfg.port, h, sizeof(h), &port);
+	addrinfo hints {}, *res = nullptr;
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = SOCK_STREAM;
+	char ps[8];
+	snprintf(ps, sizeof(ps), "%u", port);
+	if (getaddrinfo(h, ps, &hints, &res) || !res) return false;
+	int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	bool ok = fd >= 0;
+	if (ok && connect(fd, res->ai_addr, res->ai_addrlen) < 0)
+	{
+		pollfd pf { fd, POLLOUT, 0 };
+		int err = 0;
+		socklen_t el = sizeof(err);
+		ok = errno == EINPROGRESS && poll(&pf, 1, 5000) == 1
+		  && !getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) && !err;
+	}
+	freeaddrinfo(res);
+	if (!ok) { if (fd >= 0) close(fd); return false; }
+	fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
+	timeval tv { 5, 0 };
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+	std::string req = "GET " + path + " HTTP/1.0\r\nHost: " + h + "\r\nConnection: close\r\n\r\n";
+	std::string resp;
+	ok = ::send(fd, req.data(), req.size(), MSG_NOSIGNAL) == (ssize_t)req.size();
+	char buf[4096];
+	while (ok && !dl_quit)
+	{
+		ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+		if (n == 0) break;
+		if (n < 0 || resp.size() + n > limit + 4096) { ok = false; break; }
+		resp.append(buf, n);
+	}
+	close(fd);
+	size_t body = resp.find("\r\n\r\n");
+	if (!ok || dl_quit || body == std::string::npos || (resp.compare(0, 12, "HTTP/1.1 200") && resp.compare(0, 12, "HTTP/1.0 200")))
+		return false;
+	*out = resp.substr(body + 4);
+	return true;
+}
+
+// "md5 rest" lines
+static void for_lines(const std::string &text, void (*fn)(const std::string &md5, const std::string &rest, void *), void *arg)
+{
+	size_t pos = 0;
+	while (pos < text.size())
+	{
+		size_t end = text.find('\n', pos);
+		if (end == std::string::npos) end = text.size();
+		std::string line = text.substr(pos, end - pos);
+		pos = end + 1;
+		size_t sp = line.find(' ');
+		if (sp == 32) fn(line.substr(0, 32), line.substr(33), arg);
+	}
+}
+
+static void *download_thread(void *)
+{
+	std::string key = "key=" + url_enc(cfg.key[0] ? cfg.key : "-");
+	int got = 0, offered = 0;
+	std::string list;
+	if (srv_mounted && http_get("/roms?" + key, &list, 1 << 20))
+	{
+		struct Ctx { int *got, *offered; const std::string *key; } ctx { &got, &offered, &key };
+		for_lines(list, [](const std::string &md5, const std::string &rest, void *a) {
+			Ctx *c = (Ctx *)a;
+			if (dl_quit) return;
+			size_t sp = rest.find(' ');                   // "size name"
+			if (sp == std::string::npos) return;
+			std::string name = rest.substr(sp + 1);
+			unsigned long size = strtoul(rest.c_str(), nullptr, 10);
+			if (name.empty() || name[0] == '.' || name.find('/') != std::string::npos || size > (4u << 20)) return;
+			(*c->offered)++;
+			std::string data;
+			if (!http_get("/rom?" + *c->key + "&name=" + url_enc(name.c_str()), &data, 4u << 20)) return;
+			MD5Context m;
+			uint8_t d[16];
+			MD5Init(&m);
+			MD5Update(&m, (const unsigned char *)data.data(), (unsigned)data.size());
+			MD5Final(d, &m);
+			if (md5_hex(d) != md5) return;
+			std::string path = srv_dir + "/" + name;
+			FILE *f = fopen(path.c_str(), "wb");
+			if (!f) return;
+			bool w = fwrite(data.data(), 1, data.size(), f) == data.size();
+			fclose(f);
+			if (!w) { unlink(path.c_str()); return; }
+			(*c->got)++;
+			std::lock_guard<std::mutex> g(cat_mtx);
+			catalog[md5] = name;
+		}, &ctx);
+	}
+
+	std::string cat;
+	if (!dl_quit && http_get("/catalog?" + key, &cat, 1 << 20))
+		for_lines(cat, [](const std::string &md5, const std::string &rest, void *) {
+			std::lock_guard<std::mutex> g(cat_mtx);
+			catalog[md5] = rest;
+		}, nullptr);
+
+	if (dl_quit) return nullptr;
+	char text[96];
+	if (offered && got < offered) snprintf(text, sizeof(text), "Netplay: %d of %d server games loaded", got, offered);
+	else if (got) snprintf(text, sizeof(text), "Netplay: %d games in _Netplay server", got);
+	else if (list.empty() && cat.empty()) snprintf(text, sizeof(text), "Netplay: no answer from server (check server=, key=)");
+	else return nullptr;
+	post_message(text);
+	return nullptr;
+}
+
+// Main thread, at core load.
+static void server_games_start()
+{
+	srv_dir = std::string(getFullPath(user_io_get_core_path(nullptr, 0))) + "/_Netplay server";
+	mkdir(srv_dir.c_str(), 0755);
+	umount2(srv_dir.c_str(), MNT_DETACH);         // a RAM folder left over from a crash
+	srv_mounted = !mount("tmpfs", srv_dir.c_str(), "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=48m,mode=0755");
+	if (!srv_mounted) post_message("Netplay: no RAM folder for server games");
+	{
+		std::lock_guard<std::mutex> g(cat_mtx);
+		catalog.clear();
+	}
+	dl_quit = false;
+	dl_running = pthread_create(&dl_thread, nullptr, download_thread, nullptr) == 0;
+}
+
+static void server_games_stop()
+{
+	dl_quit = true;
+	if (dl_running) pthread_join(dl_thread, nullptr);
+	dl_running = false;
+	if (srv_mounted) umount2(srv_dir.c_str(), MNT_DETACH);   // the games are gone with it
+	srv_mounted = false;
+}
 
 static bool is_nes_core()
 {
@@ -405,6 +696,12 @@ void netplay_note_file(const char *name, unsigned char index, char opensave)
 	LocalInfo li {};
 	uint8_t hdr[16] = {};
 	if (!md5_file(name, li.rom_md5, hdr, sizeof(hdr))) return;
+	if (cfg.server[0])
+	{
+		std::lock_guard<std::mutex> g(cat_mtx);
+		if (!catalog.empty() && !catalog.count(md5_hex(li.rom_md5)))
+			post_message("Netplay: not the server's version of this game");
+	}
 	const char *dot = strrchr(name, '.');
 	li.rom_region = rom_region_from_header(hdr, sizeof(hdr), dot ? dot + 1 : "");
 	core_build(li.core_build);
@@ -455,11 +752,13 @@ void netplay_start(void)
 	cfg = Config();
 	load_config(&cfg);
 	nes_armed = true;
+	if (cfg.server[0]) server_games_start();
 }
 
 void netplay_stop(void)
 {
 	nes_armed = false;
+	server_games_stop();
 	if (!thread_running) return;
 	quit = true;
 	pthread_join(thread, nullptr);
