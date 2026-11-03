@@ -111,7 +111,7 @@ private:
 	void fail(uint64_t now, uint8_t bye_reason, const char *fmt, ...);
 	void finish_ok(uint64_t now, const char *text);
 	void send(const Packet &p);
-	void send_hello(uint8_t type, uint8_t accept, uint8_t reason);
+	void send_hello(uint8_t type, uint8_t accept, uint8_t reason, uint8_t version = 0);
 	uint8_t compare_peer(const Hello &h) const;
 	void handle_packet(uint64_t now, const Packet &p);
 	void arm(uint64_t now);

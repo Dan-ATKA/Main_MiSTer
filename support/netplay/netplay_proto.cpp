@@ -79,7 +79,7 @@ const char *reject_text(uint8_t r)
 	{
 	case REJ_OK:        return "OK";
 	case REJ_PROTOCOL:  return "Different netplay version";
-	case REJ_CORE:      return "Different NES core build";
+	case REJ_CORE:      return "Different core build";
 	case REJ_ROM:       return "Different ROM file";
 	case REJ_SAV:       return "Different save (.sav) file";
 	case REJ_SETTINGS:  return "Different core settings";

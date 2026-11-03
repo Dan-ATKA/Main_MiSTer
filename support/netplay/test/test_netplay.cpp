@@ -568,6 +568,25 @@ static void test_snes_vs_nes()
 	CHECK(P.fa.frame == 0 && P.fb.frame == 0);
 }
 
+static void test_nes_join_snes_host()
+{
+	printf("snes: host SNES, join NES (version 1 HELLO)\n");
+	Pair P(3, Timing(), SYS_SNES, SYS_NES);
+	int acks = 0, v1_acks = 0;
+	P.net.drop_if = [&](int from, const uint8_t *b, size_t n) {
+		if (from == 0 && n > 6 && b[4] == P_HELLO_ACK)
+		{
+			acks++;
+			// exactly the version 1 layout an old NES build or Mesen decodes
+			if (n == 4 + 2 + 1 + 48 + 4 + 1 + 2 && b[6] == PROTO_VERSION && b[n - 1] == REJ_OTHER_SYSTEM) v1_acks++;
+		}
+		return false;
+	};
+	P.run_until([&] { return P.b.failed(); }, 20000);
+	CHECKM(acks > 0 && acks == v1_acks, "%d of %d refusals in version 1 format", v1_acks, acks);
+	CHECKM(P.b.failed() && strstr(P.b.message(), "another console"), "join: %s", P.b.message());
+}
+
 static void test_snes_settings()
 {
 	printf("snes: settings\n");
@@ -605,6 +624,7 @@ int main()
 	test_snes_packets();
 	test_snes_session();
 	test_snes_vs_nes();
+	test_nes_join_snes_host();
 	test_snes_settings();
 
 	if (g_fail) { printf("FAIL: %d of %d checks\n", g_fail, g_checks); return 1; }

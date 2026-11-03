@@ -86,12 +86,12 @@ void Session::send(const Packet &p)
 	if (n && net_) net_->send(buf, n);
 }
 
-void Session::send_hello(uint8_t type, uint8_t accept, uint8_t reason)
+void Session::send_hello(uint8_t type, uint8_t accept, uint8_t reason, uint8_t version)
 {
 	Packet p {};
 	p.type = type;
 	p.session = sess_;
-	p.hello.version = proto_version(sys());
+	p.hello.version = version ? version : proto_version(sys());
 	p.hello.system = sys();
 	memcpy(p.hello.core_build, info_.core_build, 16);
 	memcpy(p.hello.rom_md5, info_.rom_md5, 16);
@@ -245,7 +245,9 @@ void Session::handle_packet(uint64_t now, const Packet &p)
 			if (r == REJ_OK && (p.hello.delay < 2 || p.hello.delay > 15)) r = REJ_DELAY;
 			if (r != REJ_OK)
 			{
-				send_hello(P_HELLO_ACK, 0, r);
+				// in the peer's own format, so a version 1 peer (NES, Mesen)
+				// can read why instead of timing out
+				send_hello(P_HELLO_ACK, 0, r, p.hello.version == PROTO_VERSION ? PROTO_VERSION : 0);
 				say("Netplay: player 2 rejected: %s", reject_text(r));
 				return;
 			}
