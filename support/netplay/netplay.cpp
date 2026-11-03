@@ -1,4 +1,4 @@
-// netplay.cpp — NES lockstep netplay, Main_MiSTer integration (SPEC.md 7)
+// netplay.cpp — NES and SNES lockstep netplay, Main_MiSTer integration (SPEC.md 7, 10)
 //
 // Threading: everything that touches SPI or the OSD (status bits, ROM reload,
 // Info boxes) runs on the main thread in netplay_poll()/netplay_note_file().
@@ -37,6 +37,7 @@
 #include "../../file_io.h"
 #include "../../menu.h"
 #include "md5.h"
+#include "../snes/snes.h"
 
 #include "netplay.h"
 #include "netplay_proto.h"
@@ -556,7 +557,8 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// Recordings (.npr): "NPR2", rom md5[16], u8 delay, u32 frames, joy[frames], u32 crcs, crc[crcs]
+// Recordings (.npr): "NPR2", rom md5[16], u8 delay, u32 frames, joy[frames], u32 crcs, crc[crcs]   (NES)
+//                   "NPR3", rom md5[16], u8 delay, u8 system, u32 frames, u16 joy[frames], u32 crcs, crc[crcs]
 
 static bool save_recording(const char *path, const Recording &r, const uint8_t *md5)
 {
@@ -568,8 +570,13 @@ static bool save_recording(const char *path, const Recording &r, const uint8_t *
 	FILE *f = fopen(path, "wb");
 	if (!f) return false;
 	uint32_t n = (uint32_t)r.joy.size(), m = (uint32_t)r.crc.size();
-	bool ok = fwrite("NPR2", 4, 1, f) == 1 && fwrite(md5, 16, 1, f) == 1
-	       && fwrite(&r.delay, 1, 1, f) == 1 && fwrite(&n, 4, 1, f) == 1 && (!n || fwrite(r.joy.data(), n, 1, f) == 1)
+	bool wide = r.system == SYS_SNES;
+	uint8_t sys = r.system;
+	std::vector<uint8_t> narrow;
+	if (!wide) for (uint16_t j : r.joy) narrow.push_back((uint8_t)j);
+	bool ok = fwrite(wide ? "NPR3" : "NPR2", 4, 1, f) == 1 && fwrite(md5, 16, 1, f) == 1
+	       && fwrite(&r.delay, 1, 1, f) == 1 && (!wide || fwrite(&sys, 1, 1, f) == 1) && fwrite(&n, 4, 1, f) == 1
+	       && (!n || (wide ? fwrite(r.joy.data(), 2 * n, 1, f) : fwrite(narrow.data(), n, 1, f)) == 1)
 	       && fwrite(&m, 4, 1, f) == 1 && (!m || fwrite(r.crc.data(), 4 * m, 1, f) == 1);
 	fclose(f);
 	return ok;
@@ -581,10 +588,21 @@ static bool load_recording(const char *path, Recording *r, uint8_t *md5)
 	if (!f) return false;
 	char magic[4];
 	uint32_t n = 0, m = 0;
-	bool ok = fread(magic, 4, 1, f) == 1 && !memcmp(magic, "NPR2", 4) && fread(md5, 16, 1, f) == 1
+	uint8_t sys = SYS_NES;
+	bool ok = fread(magic, 4, 1, f) == 1 && (!memcmp(magic, "NPR2", 4) || !memcmp(magic, "NPR3", 4));
+	bool wide = ok && magic[3] == '3';
+	ok = ok && fread(md5, 16, 1, f) == 1
 	       && fread(&r->delay, 1, 1, f) == 1 && r->delay >= 2 && r->delay <= 15
+	       && (!wide || (fread(&sys, 1, 1, f) == 1 && sys == SYS_SNES))
 	       && fread(&n, 4, 1, f) == 1 && n < 10000000;
-	if (ok) { r->joy.resize(n); ok = !n || fread(r->joy.data(), n, 1, f) == 1; }
+	r->system = (System)sys;
+	if (ok && wide) { r->joy.resize(n); ok = !n || fread(r->joy.data(), 2 * n, 1, f) == 1; }
+	else if (ok)
+	{
+		std::vector<uint8_t> narrow(n);
+		ok = !n || fread(narrow.data(), n, 1, f) == 1;
+		r->joy.assign(narrow.begin(), narrow.end());
+	}
 	if (ok) ok = fread(&m, 4, 1, f) == 1 && m < 10000000;
 	if (ok) { r->crc.resize(m); ok = !m || fread(r->crc.data(), 4 * m, 1, f) == 1; }
 	fclose(f);
@@ -604,8 +622,16 @@ static std::string        index_path;         // netplay/index-<core>.txt (full 
 static Config            cfg;
 static pthread_t         thread;
 static bool              thread_running = false;
-static bool              nes_armed = false;  // an NES core is loaded; the thread starts with the first netplay ROM
+static bool              core_armed = false; // a netplay core is loaded; the thread starts with the first netplay ROM
+static System            core_sys = SYS_NES; // which one (set at core load)
 static std::atomic<bool> quit { false };
+
+// The core's game files
+static bool is_game_ext(const char *ext)
+{
+	if (core_sys == SYS_SNES) return !strcasecmp(ext, ".sfc") || !strcasecmp(ext, ".smc");
+	return !strcasecmp(ext, ".nes");
+}
 
 static std::mutex        info_mtx;          // guards the fields below
 static LocalInfo         rom_info;
@@ -667,7 +693,7 @@ static void game_name(const std::string &path, char *out, size_t cap)
 
 static void *netplay_thread(void *)
 {
-	volatile uint8_t *mem = (volatile uint8_t *)shmem_map(MB_PHYS, MB_SIZE);
+	volatile uint8_t *mem = (volatile uint8_t *)shmem_map(mailbox_phys(core_sys), MB_SIZE);
 	if (!mem) { post_message("Netplay: cannot map DDR3 mailbox"); return nullptr; }
 	Mailbox mb { mem };
 
@@ -704,6 +730,7 @@ static void *netplay_thread(void *)
 			delete udp; udp = nullptr;      // leaves the server's room
 			lobby_host("");
 			rec = Recording();
+			rec.system = core_sys;
 			saved = false;
 			left = false;
 			reload_req = false;
@@ -1019,8 +1046,8 @@ static void index_dir(const std::string &dir, int depth, std::map<std::string, I
 		if (stat(p.c_str(), &st)) continue;
 		if (S_ISDIR(st.st_mode)) { index_dir(p, depth + 1, cache, now); continue; }
 		size_t dot = n.rfind('.');
-		if (!S_ISREG(st.st_mode) || dot == std::string::npos || strcasecmp(n.c_str() + dot, ".nes")) continue;
-		if (st.st_size < 16 || st.st_size > (4 << 20)) continue;
+		if (!S_ISREG(st.st_mode) || dot == std::string::npos || !is_game_ext(n.c_str() + dot)) continue;
+		if (st.st_size < 16 || st.st_size > (core_sys == SYS_SNES ? (16 << 20) : (4 << 20))) continue;
 		auto c = cache.find(p);
 		if (c != cache.end() && c->second.size == (long long)st.st_size && c->second.mtime == (long long)st.st_mtime)
 		{
@@ -1081,7 +1108,7 @@ static void *index_thread(void *)
 // ---------------------------------------------------------------------------
 // The lobby: <games>/_Netplay is a RAM folder (tmpfs) with "Server games" (the
 // server's roms folder, md5-checked) and "Rooms": one folder per waiting room,
-// "<name> - <game>/<game>.nes" (SPEC.md 7, "Server and lobby").
+// "<name> - <game>/<game>.nes" (.sfc for SNES; SPEC.md 7, "Server and lobby").
 // The OSD file browser re-reads a folder each time it is opened. Loading a
 // file from Rooms joins that room. Nothing is written to the SD card.
 
@@ -1104,10 +1131,14 @@ static void download_games(const std::string &key)
 {
 	int got = 0, offered = 0;
 	std::string list;
-	if (srv_mounted && http_get("/roms?" + key, &list, 1 << 20))
+	// the server's games for this core: roms/<core>/ (NES also roms/ itself)
+	std::string core_q = "&core=" + url_enc(core_name.c_str());
+	unsigned long max_size = core_sys == SYS_SNES ? (8u << 20) : (4u << 20);
+	if (srv_mounted && http_get("/roms?" + key + core_q, &list, 1 << 20))
 	{
 		size_t total = 0;                                  // keep room in the 48 MB for room copies
-		struct Ctx { int *got, *offered; const std::string *key; size_t *total; } ctx { &got, &offered, &key, &total };
+		std::string kq = key + core_q;
+		struct Ctx { int *got, *offered; const std::string *key; size_t *total; unsigned long max; } ctx { &got, &offered, &kq, &total, max_size };
 		for_lines(list, [](const std::string &md5, const std::string &rest, void *a) {
 			Ctx *c = (Ctx *)a;
 			if (dl_quit || !is_hex(md5, 32)) return;
@@ -1115,11 +1146,11 @@ static void download_games(const std::string &key)
 			if (sp == std::string::npos) return;
 			std::string name = rest.substr(sp + 1);
 			unsigned long size = strtoul(rest.c_str(), nullptr, 10);
-			if (clean_file(name, 120) != name || name.empty() || size > (4u << 20)) return;
+			if (clean_file(name, 120) != name || name.empty() || size > c->max) return;
 			(*c->offered)++;
 			if (*c->total + size > (32u << 20)) return;
 			std::string data;
-			if (!http_get("/rom?" + *c->key + "&name=" + url_enc(name.c_str()), &data, 4u << 20)) return;
+			if (!http_get("/rom?" + *c->key + "&name=" + url_enc(name.c_str()), &data, c->max)) return;
 			MD5Context m;
 			uint8_t d[16];
 			MD5Init(&m);
@@ -1222,7 +1253,7 @@ static void update_rooms(const std::string &list)
 		}
 		if (!src.empty() && copy_failed.count(f[3])) src.clear();
 		// The room is a folder with the game under the host's file name, so the
-		// core's .sav is saves/NES/<game>.sav on both sides.
+		// core's .sav is saves/<core>/<game>.sav on both sides.
 		std::string entry;
 		for (int n = 1; n < 10; n++)
 		{
@@ -1230,7 +1261,10 @@ static void update_rooms(const std::string &list)
 			entry = src.empty() ? b + " (missing game)" : b;
 			if (!want.count(entry)) break;
 		}
-		want[entry] = Want { RoomFile { f[0], f[3] }, src, game + ".nes" };
+		size_t sdot = src.rfind('.');
+		std::string ext = (sdot != std::string::npos && is_game_ext(src.c_str() + sdot)) ? src.substr(sdot)
+		                : (core_sys == SYS_SNES ? ".sfc" : ".nes");
+		want[entry] = Want { RoomFile { f[0], f[3] }, src, game + ext };
 	}
 
 	// remove what is no longer wanted (or no longer the same room)
@@ -1378,9 +1412,38 @@ static bool room_of(const std::string &full, uint32_t seq, RoomFile *out)
 	return true;
 }
 
-static bool is_nes_core()
+// The loaded core: SYS_NES, SYS_SNES, or -1 for one without netplay
+static int netplay_system()
 {
-	return !strcasecmp(user_io_get_core_name(), "NES");
+	const char *n = user_io_get_core_name();
+	if (!strcasecmp(n, "NES")) return SYS_NES;
+	if (!strcasecmp(n, "SNES")) return SYS_SNES;
+	return -1;
+}
+
+// SNES (SPEC.md 10.2): 1 if the cartridge needs something that cannot be the
+// same on both sides: MSU-1 (streamed from the SD card), BS-X, a real-time
+// clock (S-RTC, SPC7110 with RTC), or the competition carts' timers.
+static uint8_t snes_refused(const char *name)
+{
+	const char *dot = strrchr(name, '.');
+	if (dot && !strcasecmp(dot, ".bs")) return 1;
+	std::string msu = name;
+	size_t d = msu.rfind('.');
+	if (d != std::string::npos) msu.resize(d);
+	msu += ".msu";
+	if (FileExists(msu.c_str())) return 1;
+	fileTYPE f = {};
+	if (!FileOpen(&f, name, 1)) return 1;
+	uint8_t t = snes_get_header(&f)[1];     // ROM type as the core gets it
+	FileClose(&f);
+	uint8_t chip = t >> 4, map = t & 0x0F;
+	if (t == 0x30) return 1;                          // BS-X BIOS
+	if (chip == 0x0 && (map & 0x08)) return 1;        // S-RTC
+	if (chip == 0x0 && map == 3) return 1;            // LoROM with a BS-X slot
+	if (chip == 0xD && (map & 0x08)) return 1;        // SPC7110 with RTC
+	if (chip == 0xE || chip == 0xF) return 1;         // Campus Challenge '92, PowerFest '94
+	return 0;
 }
 
 static void core_build(uint8_t out[16])
@@ -1417,14 +1480,14 @@ static void start_thread();
 
 void netplay_note_file(const char *name, unsigned char index, char opensave)
 {
-	if (!nes_armed || own_reload || !is_nes_core()) return;
-	// Only the game slot ("FS,NESFDSNSF", OSD index 1) starts a session. Index 0
-	// is boot0.rom, 2 the FDS BIOS, 3 a custom palette.
+	if (!core_armed || own_reload || netplay_system() != core_sys) return;
+	// Only the game slot (OSD index 1) starts a session. NES: index 0 is
+	// boot0.rom, 2 the FDS BIOS, 3 a custom palette. SNES: 4 is an SPC file.
 	if ((index & 0x3F) != 1) return;
 
-	// OSD "Netplay" [89:88]: 0 netplay.ini, 1 Off, 2 Host, 3 Join
+	// OSD "Netplay" (NES [89:88], SNES [59:58]): 0 netplay.ini, 1 Off, 2 Host, 3 Join
 	static const Mode osd_modes[4] = { M_OFF, M_OFF, M_HOST, M_JOIN };
-	uint32_t osd = user_io_status_get("[89:88]");
+	uint32_t osd = user_io_status_get(core_sys == SYS_SNES ? "[59:58]" : "[89:88]");
 	Mode mode = osd ? osd_modes[osd & 3] : cfg.mode;
 	std::string room;
 	if (cfg.server[0])
@@ -1448,6 +1511,7 @@ void netplay_note_file(const char *name, unsigned char index, char opensave)
 	if (mode == M_OFF && !thread_running) return;   // nothing to stop, nothing to start
 
 	LocalInfo li {};
+	li.system = core_sys;
 	uint8_t hdr[16] = {};
 	if (!md5_file(name, li.rom_md5, hdr, sizeof(hdr))) return;
 	if (cfg.server[0])
@@ -1457,17 +1521,28 @@ void netplay_note_file(const char *name, unsigned char index, char opensave)
 			post_message("Netplay: not the server's version of this game");
 	}
 	const char *dot = strrchr(name, '.');
-	li.rom_region = rom_region_from_header(hdr, sizeof(hdr), dot ? dot + 1 : "");
+	li.rom_region = core_sys == SYS_SNES ? snes_refused(name) : rom_region_from_header(hdr, sizeof(hdr), dot ? dot + 1 : "");
 	core_build(li.core_build);
 
 	// .sav next to the other saves, same base name
 	const char *base = strrchr(name, '/');
-	std::string sav = std::string("saves/NES/") + (base ? base + 1 : name);
+	std::string sav = std::string("saves/") + core_name + "/" + (base ? base + 1 : name);
 	size_t d = sav.rfind('.');
 	if (d != std::string::npos) sav.resize(d);
 	sav += ".sav";
 	if (!md5_file(sav.c_str(), li.sav_md5, nullptr, 0)) memset(li.sav_md5, 0, 16);
 
+	if (core_sys == SYS_SNES)
+	{
+		li.snes.region      = (uint8_t)user_io_status_get("[15:14]");
+		li.snes.header      = (uint8_t)user_io_status_get("[3:1]");
+		li.snes.blend_off   = (uint8_t)user_io_status_get("[16]");
+		li.snes.aclk        = (uint8_t)user_io_status_get("[30]");
+		li.snes.wram        = (uint8_t)user_io_status_get("[22:21]");
+		li.snes.aram        = (uint8_t)user_io_status_get("[45:44]");
+		li.snes.gsu_slowrom = (uint8_t)user_io_status_get("[46]");
+		li.snes.sufami_swap = (uint8_t)user_io_status_get("[31]");
+	}
 	li.settings.sys_type   = (uint8_t)user_io_status_get("[72:70]");
 	li.settings.ram_clear  = (uint8_t)user_io_status_get("[66:65]");
 	li.settings.ppu_reset  = (uint8_t)user_io_status_get("[64]");
@@ -1506,17 +1581,19 @@ static void start_thread()
 // option can still host (port 7845, delay 2); Join needs its peer=.
 void netplay_start(void)
 {
-	if (thread_running || !is_nes_core()) return;
+	int sys = netplay_system();
+	if (thread_running || sys < 0) return;
+	core_sys = (System)sys;
 	cfg = Config();
 	load_config(&cfg);
 	core_name = user_io_get_core_name();
-	nes_armed = true;
+	core_armed = true;
 	if (cfg.server[0]) server_games_start();
 }
 
 void netplay_stop(void)
 {
-	nes_armed = false;
+	core_armed = false;
 	server_games_stop();
 	if (!thread_running) return;
 	quit = true;
@@ -1526,7 +1603,7 @@ void netplay_stop(void)
 
 void netplay_poll(void)
 {
-	if (!thread_running && !nes_armed) return;   // lobby messages come before any session
+	if (!thread_running && !core_armed) return;   // lobby messages come before any session
 
 	if (reload_req)
 	{

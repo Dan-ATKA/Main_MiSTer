@@ -17,6 +17,7 @@
 #include <string>
 
 #include "../netplay.h"
+#include "../../../file_io.h"
 #include "fake_fpga.h"
 
 using namespace netplay;
@@ -24,11 +25,13 @@ using namespace netplay;
 static FakeFpga   *fpga;
 static std::string workdir;
 static int         reloads = 0;
+// NP_SYSTEM=snes: the SNES core (SPEC.md 10), else NES
+static bool        snes = false;
 
 // --- stubs for the MiSTer functions netplay.cpp uses ------------------------
 
-char *user_io_get_core_name(int) { static char n[] = "NES"; return n; }
-char *user_io_get_core_path(const char *, int) { static char p[] = "games/NES"; return p; }
+char *user_io_get_core_name(int) { static char n[] = "NES", sn[] = "SNES"; return snes ? sn : n; }
+char *user_io_get_core_path(const char *, int) { static char p[] = "games/NES", sp[] = "games/SNES"; return snes ? sp : p; }
 
 // The RAM folder for server games is a plain folder here (no root needed).
 extern "C" int mount(const char *, const char *, const char *, unsigned long, const void *) { return 0; }
@@ -36,15 +39,16 @@ extern "C" int umount2(const char *, int) { return 0; }
 
 char *user_io_get_confstr(int index)
 {
-	static char a[] = "NES", b[] = "V,v261030";
-	return index == 0 ? a : index == 1 ? b : nullptr;
+	static char a[] = "NES", sa[] = "SNES", b[] = "V,v261030";
+	return index == 0 ? (snes ? sa : a) : index == 1 ? b : nullptr;
 }
 
-static uint32_t osd_netplay = 0;            // [89:88]: 0 = netplay.ini, 2 Host, 3 Join
+static uint32_t osd_netplay = 0;            // NES [89:88], SNES [59:58]: 0 = netplay.ini, 2 Host, 3 Join
 
 uint32_t user_io_status_get(const char *opt, int)
 {
-	if (!strcmp(opt, "[89:88]")) return osd_netplay;
+	if (!strcmp(opt, snes ? "[59:58]" : "[89:88]")) return osd_netplay;
+	if (snes && (!strcmp(opt, "[22:21]") || !strcmp(opt, "[45:44]"))) return 1;   // WRAM/ARAM 00FF
 	if (!strcmp(opt, "[66:65]")) return 1;   // RAM Clear $00
 	if (!strcmp(opt, "[20]")) return 1;      // cheats off
 	return 0;
@@ -68,7 +72,19 @@ const char *getFullPath(const char *name)
 
 void Info(const char *message, int, int, int, int) { printf("[osd] %s\n", message); fflush(stdout); }
 
-void *shmem_map(uint32_t, uint32_t) { return fpga->own; }
+void *shmem_map(uint32_t phys, uint32_t)
+{
+	if (phys != mailbox_phys(snes ? SYS_SNES : SYS_NES)) { printf("[harness] wrong mailbox address %08x\n", phys); return nullptr; }
+	return fpga->own;
+}
+
+// file_io and the SNES header, as far as netplay.cpp uses them
+fileTYPE::fileTYPE() {}
+fileTYPE::~fileTYPE() {}
+int FileExists(const char *name, int) { struct stat st; return !stat(getFullPath(name), &st); }
+int FileOpen(fileTYPE *, const char *name, char) { struct stat st; return !stat(getFullPath(name), &st); }
+int FileClose(fileTYPE *) { return 1; }
+uint8_t *snes_get_header(fileTYPE *) { static uint8_t hdr[512]; return hdr; }   // LoROM, no chip
 int shmem_unmap(void *, uint32_t) { return 1; }
 
 // -----------------------------------------------------------------------------
@@ -84,13 +100,15 @@ static void make_rom(const char *path)            // same bytes on both sides
 {
 	FILE *f = fopen(path, "wb");
 	uint8_t hdr[16] = {'N', 'E', 'S', 0x1A, 2, 1};
-	fwrite(hdr, 16, 1, f);
+	if (!snes) fwrite(hdr, 16, 1, f);
 	for (int i = 0; i < 40960; i++) fputc((i * 7) & 0xFF, f);
 	fclose(f);
 }
 
 int main(int argc, char **argv)
 {
+	snes = getenv("NP_SYSTEM") && !strcasecmp(getenv("NP_SYSTEM"), "snes");
+	const char *sysdir = snes ? "SNES" : "NES", *ext = snes ? ".sfc" : ".nes";
 	if (argc == 3 && !strcmp(argv[1], "makerom")) { make_rom(argv[2]); return 0; }
 	if (argc != 4) { fprintf(stderr, "usage: udp_harness <host|join> <workdir> <frames>\n"); return 2; }
 	bool host = !strcmp(argv[1], "host");
@@ -117,21 +135,21 @@ int main(int argc, char **argv)
 		        host ? "P\xc3\xa4r/../Host" : "Join\tor", getenv("NP_DIRECT") ? getenv("NP_DIRECT") : "yes");
 	fclose(f);
 
-	std::string game = "game.nes";
+	std::string game = std::string("game") + ext;
 	if (server)
 	{
 		std::string d = getFullPath("games");
 		mkdir(d.c_str(), 0755);
-		d += "/NES";
+		d += std::string("/") + sysdir;
 		mkdir(d.c_str(), 0755);
-		game = "games/NES/_Netplay/Server games/game.nes";
+		game = std::string("games/") + sysdir + "/_Netplay/Server games/game" + ext;
 		// NP_SAV: the same battery save on both sides, under the game's name. A
 		// join from Rooms must look for it there too, or the host refuses it.
 		if (getenv("NP_SAV"))
 		{
 			std::string sv = getFullPath("saves");
 			mkdir(sv.c_str(), 0755);
-			sv += "/NES";
+			sv += std::string("/") + sysdir;
 			mkdir(sv.c_str(), 0755);
 			FILE *s = fopen((sv + "/game.sav").c_str(), "wb");
 			for (int i = 0; i < 8192; i++) fputc((i * 13) & 0xFF, s);
@@ -140,7 +158,7 @@ int main(int argc, char **argv)
 	}
 	else make_rom(getFullPath(game.c_str()));
 
-	fpga = new FakeFpga(host ? 0 : 1);
+	fpga = new FakeFpga(host ? 0 : 1, snes ? SYS_SNES : SYS_NES);
 	netplay_start();
 	if (server)                                // wait for the download
 	{
@@ -152,7 +170,7 @@ int main(int argc, char **argv)
 	}
 	if (server && !host && !autojoin)          // pick the host's room
 	{
-		std::string rooms = std::string(getFullPath("games/NES/_Netplay/Rooms"));
+		std::string rooms = std::string(getFullPath((std::string("games/") + sysdir + "/_Netplay/Rooms").c_str()));
 		std::string pick;
 		for (uint64_t t = now_ms(); pick.empty() && now_ms() - t < 15000; usleep(10000))
 		{
@@ -169,7 +187,7 @@ int main(int argc, char **argv)
 						while (dirent *x = readdir(g))
 						{
 							size_t l = strlen(x->d_name);
-							if (l > 4 && !strcmp(x->d_name + l - 4, ".nes")) pick = std::string(e->d_name) + "/" + x->d_name;
+							if (l > 4 && !strcmp(x->d_name + l - 4, ext)) pick = std::string(e->d_name) + "/" + x->d_name;
 						}
 						closedir(g);
 					}
@@ -179,7 +197,7 @@ int main(int argc, char **argv)
 		}
 		if (pick.empty()) { printf("[harness] no room in the lobby\n"); return 1; }
 		printf("[harness] room file: %s\n", pick.c_str());
-		game = "games/NES/_Netplay/Rooms/" + pick;
+		game = std::string("games/") + sysdir + "/_Netplay/Rooms/" + pick;
 	}
 	netplay_note_file("palette.pal", 3, 0);    // a custom palette must not start a session
 	netplay_note_file(game.c_str(), 1, 1);

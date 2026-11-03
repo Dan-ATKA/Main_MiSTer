@@ -1,4 +1,4 @@
-// netplay_session.h — NES netplay session engine (SPEC.md 3, 4, 7)
+// netplay_session.h — NES and SNES netplay session engine (SPEC.md 3, 4, 7, 10)
 //
 // Single-threaded and free of OS calls: the mailbox is a plain pointer and
 // the network sits behind Transport, so the whole engine runs in the x86
@@ -46,18 +46,21 @@ enum Phase : uint8_t
 
 struct LocalInfo
 {
+	System   system = SYS_NES;
 	uint8_t  core_build[16];
 	uint8_t  rom_md5[16];
 	uint8_t  sav_md5[16];
-	Settings settings;
-	uint8_t  rom_region;
+	Settings settings;          // NES
+	SnesSettings snes;          // SNES
+	uint8_t  rom_region;        // NES: see rom_region_from_header(); SNES: 0 supported, 1 refused chip
 };
 
-// Record/replay data: one controller byte and one CRC per frame.
+// Record/replay data: one controller sample and one CRC per frame.
 struct Recording
 {
 	uint8_t               delay = 0;   // input delay the recording was made with
-	std::vector<uint8_t>  joy;
+	System                system = SYS_NES;
+	std::vector<uint16_t> joy;
 	std::vector<uint32_t> crc;
 };
 
@@ -101,7 +104,7 @@ public:
 private:
 	static constexpr uint32_t WIN = 1024;   // frames of history kept per stream
 
-	struct Slot8  { uint32_t f; uint8_t  v; bool ok; };
+	struct Slot16 { uint32_t f; uint16_t v; bool ok; };
 	struct Slot32 { uint32_t f; uint32_t v; bool ok; };
 
 	void say(const char *fmt, ...);
@@ -115,6 +118,9 @@ private:
 	void start_run(uint64_t now);
 	void run(uint64_t now);
 	void put_crc(Slot32 *ring, uint32_t f, uint32_t v, uint64_t now);
+	System sys() const { return info_.system; }
+	bool   wide() const { return info_.system == SYS_SNES; }
+	uint32_t packed_settings() const;
 
 	Mode       mode_;
 	uint8_t    delay_;
@@ -143,7 +149,7 @@ private:
 	uint32_t   crc_checked_ = 0;
 	uint16_t   stalls_ = 0;
 
-	std::vector<Slot8>  local_, remote_;
+	std::vector<Slot16> local_, remote_;
 	std::vector<Slot32> my_crc_, peer_crc_;
 };
 

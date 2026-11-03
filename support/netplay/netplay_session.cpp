@@ -14,8 +14,8 @@ Session::Session(Mode mode, uint8_t delay, Mailbox mb, Transport *net, Recording
 	// A replay must use the delay it was recorded with, or every input shifts.
 	if (mode_ == M_REPLAY && rec_ && rec_->delay) delay_ = rec_->delay;
 	if (mode_ == M_RECORD && rec_) rec_->delay = delay_;
-	local_.assign(WIN, Slot8{0, 0, false});
-	remote_.assign(WIN, Slot8{0, 0, false});
+	local_.assign(WIN, Slot16{0, 0, false});
+	remote_.assign(WIN, Slot16{0, 0, false});
 	my_crc_.assign(WIN, Slot32{0, 0, false});
 	peer_crc_.assign(WIN, Slot32{0, 0, false});
 }
@@ -82,7 +82,7 @@ void Session::stop(uint64_t now, const char *why)
 void Session::send(const Packet &p)
 {
 	uint8_t buf[MAX_PACKET];
-	size_t n = encode(p, buf, sizeof(buf));
+	size_t n = encode(p, buf, sizeof(buf), wide());
 	if (n && net_) net_->send(buf, n);
 }
 
@@ -91,24 +91,33 @@ void Session::send_hello(uint8_t type, uint8_t accept, uint8_t reason)
 	Packet p {};
 	p.type = type;
 	p.session = sess_;
-	p.hello.version = PROTO_VERSION;
+	p.hello.version = proto_version(sys());
+	p.hello.system = sys();
 	memcpy(p.hello.core_build, info_.core_build, 16);
 	memcpy(p.hello.rom_md5, info_.rom_md5, 16);
 	memcpy(p.hello.sav_md5, info_.sav_md5, 16);
-	p.hello.settings = pack_settings(info_.settings);
+	p.hello.settings = packed_settings();
 	p.hello.delay = delay_;
 	p.hello.accept = accept;
 	p.hello.reason = reason;
 	send(p);
 }
 
+uint32_t Session::packed_settings() const
+{
+	return sys() == SYS_SNES ? pack_settings(info_.snes) : pack_settings(info_.settings);
+}
+
 uint8_t Session::compare_peer(const Hello &h) const
 {
-	if (h.version != PROTO_VERSION) return REJ_PROTOCOL;
+	if (h.version != PROTO_VERSION && h.version != PROTO_VERSION_SNES) return REJ_PROTOCOL;
+	uint8_t peer_sys = h.version >= 2 ? h.system : (uint8_t)SYS_NES;
+	if (peer_sys != sys()) return REJ_OTHER_SYSTEM;
+	if (h.version != proto_version(sys())) return REJ_PROTOCOL;
 	if (memcmp(h.core_build, info_.core_build, 16)) return REJ_CORE;
 	if (memcmp(h.rom_md5, info_.rom_md5, 16)) return REJ_ROM;
 	if (memcmp(h.sav_md5, info_.sav_md5, 16)) return REJ_SAV;
-	if (h.settings != pack_settings(info_.settings)) return REJ_SETTINGS;
+	if (h.settings != packed_settings()) return REJ_SETTINGS;
 	return REJ_OK;
 }
 
@@ -123,13 +132,13 @@ void Session::step(uint64_t now)
 		Packet p;
 		int n;
 		while (phase_ != PH_DONE && (n = net_->recv(buf, sizeof(buf))) >= 0)
-			if (decode(buf, (size_t)n, &p)) handle_packet(now, p);
+			if (decode(buf, (size_t)n, &p, wide())) handle_packet(now, p);
 	}
 
 	switch (phase_)
 	{
 	case PH_WAIT_CORE:
-		if (!have_info_ || mb_.rd(MB_MAGIC) != MAGIC_VALUE) break;
+		if (!have_info_ || mb_.rd(MB_MAGIC) != mailbox_magic(sys())) break;
 		// A previous session may have just written CTRL=0: wait until the core
 		// has seen it, or a fast re-arm would land before it ever went IDLE.
 		if (decode_status(mb_.rd(MB_STATUS)).state != FS_IDLE)
@@ -138,7 +147,8 @@ void Session::step(uint64_t now)
 			break;
 		}
 		{
-			uint8_t r = check_local(info_.settings, info_.rom_region, delay_);
+			uint8_t r = sys() == SYS_SNES ? check_local(info_.snes, info_.rom_region, delay_)
+			                              : check_local(info_.settings, info_.rom_region, delay_);
 			if (r != REJ_OK)
 			{
 				// nothing armed yet: no BYE, no CTRL write
@@ -190,7 +200,7 @@ void Session::step(uint64_t now)
 	case PH_SETTLE:
 		if (now - t_phase_ < t_.settle_ms) break;
 		for (uint32_t f = 0; f < delay_; f++)
-			mb_.wr(ring_off(MB_INPUT, f), input_word(f, sess_, 0, 0));
+			mb_.wr(ring_off(MB_INPUT, f), input_word(sys(), f, sess_, 0, 0));
 		input_next_ = delay_;
 		if (mode_ == M_HOST || mode_ == M_JOIN)
 		{
@@ -288,7 +298,7 @@ void Session::handle_packet(uint64_t now, const Packet &p)
 			uint32_t f = p.input.first_frame + i;
 			if (f < p.input.first_frame) break;       // wrapped: malformed
 			if (f < remote_next_ || f >= remote_next_ + WIN) continue;
-			Slot8 &s = remote_[f % WIN];
+			Slot16 &s = remote_[f % WIN];
 			s.f = f; s.v = p.input.joy[i]; s.ok = true;
 		}
 		while (remote_[remote_next_ % WIN].ok && remote_[remote_next_ % WIN].f == remote_next_)
@@ -369,10 +379,10 @@ void Session::run(uint64_t now)
 
 	// LOCAL[] from the FPGA
 	bool fresh = false;
-	uint8_t joy;
-	while (decode_local(mb_.rd(ring_off(MB_LOCAL, local_next_)), local_next_, sess_, &joy))
+	uint16_t joy;
+	while (decode_local(sys(), mb_.rd(ring_off(MB_LOCAL, local_next_)), local_next_, sess_, &joy))
 	{
-		Slot8 &s = local_[local_next_ % WIN];
+		Slot16 &s = local_[local_next_ % WIN];
 		s.f = local_next_; s.v = joy; s.ok = true;
 		if (mode_ == M_RECORD && rec_) rec_->joy.push_back(joy);
 		local_next_++;
@@ -410,7 +420,7 @@ void Session::run(uint64_t now)
 		// core has posted LOCAL[k-D], so the 256-entry ring can never overrun.
 		uint32_t src = input_next_ - delay_;
 		if (src >= local_next_) break;
-		uint8_t me, other = 0;
+		uint16_t me, other = 0;
 
 		if (mode_ == M_REPLAY)
 		{
@@ -425,9 +435,9 @@ void Session::run(uint64_t now)
 			other = remote_[src % WIN].v;
 		}
 
-		uint8_t p1 = (mode_ == M_JOIN) ? other : me;
-		uint8_t p2 = (mode_ == M_JOIN) ? me : other;
-		mb_.wr(ring_off(MB_INPUT, input_next_), input_word(input_next_, sess_, p1, p2));
+		uint16_t p1 = (mode_ == M_JOIN) ? other : me;
+		uint16_t p2 = (mode_ == M_JOIN) ? me : other;
+		mb_.wr(ring_off(MB_INPUT, input_next_), input_word(sys(), input_next_, sess_, p1, p2));
 		input_next_++;
 	}
 

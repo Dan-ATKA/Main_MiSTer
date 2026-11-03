@@ -70,10 +70,13 @@ struct End : Transport
 	void lock_peer() override {}
 };
 
-static LocalInfo make_info()
+static LocalInfo make_info(System sys = SYS_NES)
 {
 	LocalInfo li {};
-	memcpy(li.core_build, "NES_20261030____", 16);
+	li.system = sys;
+	li.snes.wram = 1;
+	li.snes.aram = 3;
+	memcpy(li.core_build, sys == SYS_SNES ? "SNES_20261103___" : "NES_20261030____", 16);
 	memset(li.rom_md5, 0xAB, 16);
 	li.settings.ram_clear = 1;
 	li.settings.cheats_off = 1;
@@ -87,16 +90,17 @@ struct Pair
 {
 	Net net;
 	End ea { &net, 0 }, eb { &net, 1 };
-	FakeFpga fa { 0 }, fb { 1 };
+	FakeFpga fa, fb;
 	Session a, b;
 	uint64_t now = 0;
 
-	Pair(uint8_t delay = 3, Timing t = Timing())
-		: a(M_HOST, delay, fa.mb, &ea, nullptr, 0x42, t),
+	Pair(uint8_t delay = 3, Timing t = Timing(), System sa = SYS_NES, System sb = SYS_NES)
+		: fa(0, sa), fb(1, sb),
+		  a(M_HOST, delay, fa.mb, &ea, nullptr, 0x42, t),
 		  b(M_JOIN, 2, fb.mb, &eb, nullptr, 0, t)
 	{
-		a.set_local(make_info());
-		b.set_local(make_info());
+		a.set_local(make_info(sa));
+		b.set_local(make_info(sb));
 	}
 
 	void step()
@@ -237,7 +241,7 @@ static void check_same_inputs(Pair &P, uint8_t delay)
 	int bad = 0;
 	for (size_t f = 0; f < n; f++) if (P.fa.seen[f] != P.fb.seen[f]) bad++;
 	CHECKM(bad == 0, "%d of %zu frames saw different inputs", bad, n);
-	CHECK(P.fa.seen[0] == std::make_pair((uint8_t)0, (uint8_t)0));
+	CHECK(P.fa.seen[0] == std::make_pair((uint16_t)0, (uint16_t)0));
 	CHECK(P.fa.seen.size() > delay);
 	(void)delay;
 }
@@ -489,6 +493,95 @@ static void test_bad_local_settings()
 	CHECK(f.mb.rd(MB_CTRL) == 0);
 }
 
+// ---------------------------------------------------------------------------
+// SNES (SPEC.md 10)
+
+static void test_snes_words()
+{
+	printf("snes: mailbox words\n");
+	uint64_t w = input_word(SYS_SNES, 0x12345, 0x5A, 0xABC, 0x123);
+	CHECK((uint32_t)w == ((0x345u << 20) | (0x5Au << 12) | 0xABC));
+	CHECK((uint32_t)(w >> 32) == ((0x345u << 20) | (0x5Au << 12) | 0x123));
+	CHECK(input_word(SYS_NES, 7, 0x5A, 0x81, 0x42) == input_word(7, 0x5A, 0x81, 0x42));   // NES unchanged
+
+	uint16_t j;
+	uint32_t half = (7u << 20) | (0x5Au << 12) | 0xFED;
+	CHECK(decode_local(SYS_SNES, (uint64_t)half << 32 | half, 7, 0x5A, &j) && j == 0xFED);
+	CHECK(!decode_local(SYS_SNES, (uint64_t)half << 32 | half, 8, 0x5A, &j));
+	CHECK(!decode_local(SYS_SNES, (uint64_t)half << 32 | half, 7, 0x5B, &j));
+	CHECK(!decode_local(SYS_SNES, (uint64_t)half << 32 | (half ^ 1), 7, 0x5A, &j));   // torn
+	CHECK(decode_local(SYS_SNES, (uint64_t)half << 32 | half, 7 + 4096, 0x5A, &j));   // 12-bit tag: 4096 frames apart look the same (the ring has 256)
+	CHECK(!decode_local(SYS_SNES, INVALID_WORD, 0, 0, &j));
+	CHECK(!decode_local(SYS_SNES, INVALID_WORD, 0xFFF, 0, &j));
+	CHECK(mailbox_phys(SYS_SNES) == 0x3FC00000 && mailbox_phys(SYS_NES) == 0x3C000000);
+	CHECK(mailbox_magic(SYS_SNES) == 0x3130504E53454E53ULL);
+}
+
+static void test_snes_packets()
+{
+	printf("snes: packets\n");
+	uint8_t buf[MAX_PACKET];
+	Packet p {}, q;
+	p.type = P_INPUT; p.session = 7; p.input.first_frame = 9; p.input.count = 3;
+	p.input.joy[0] = 0xFFF; p.input.joy[1] = 0x800; p.input.joy[2] = 0x001;
+	size_t n = encode(p, buf, sizeof(buf), true);
+	CHECK(n == 4 + 2 + 4 + 1 + 2 * 3);
+	CHECK(decode(buf, n, &q, true) && q.input.count == 3 && q.input.joy[0] == 0xFFF && q.input.joy[1] == 0x800);
+	CHECK(!decode(buf, n, &q, false));            // a NES peer never reads it as narrow
+	size_t nn = encode(p, buf, sizeof(buf), false);
+	CHECK(nn == 4 + 2 + 4 + 1 + 3 && buf[11] == 0xFF);   // NES keeps one byte per sample
+
+	Packet h {}; h.type = P_HELLO; h.hello.version = 1; h.hello.delay = 3;
+	CHECK(encode(h, buf, sizeof(buf)) == 4 + 2 + 1 + 48 + 4 + 1);    // NES HELLO: unchanged length
+	h.hello.version = PROTO_VERSION_SNES; h.hello.system = SYS_SNES;
+	n = encode(h, buf, sizeof(buf));
+	CHECK(n == 4 + 2 + 1 + 1 + 48 + 4 + 1 && buf[7] == SYS_SNES);
+	CHECK(decode(buf, n, &q) && q.hello.version == 2 && q.hello.system == SYS_SNES && q.hello.delay == 3);
+}
+
+static void test_snes_session()
+{
+	printf("snes: session over a lossy link\n");
+	Pair P(3, Timing(), SYS_SNES, SYS_SNES);
+	rng_state = 4242;
+	P.net.loss_pct = 5; P.net.delay_ms = 30; P.net.jitter_ms = 10;
+	bool ok = P.run_until([&] { return P.fa.frame >= 2000 && P.fb.frame >= 2000; }, 120000);
+	CHECKM(ok, "did not reach 2000 frames: A %s / B %s", P.a.message(), P.b.message());
+	CHECK(P.a.phase() == PH_RUN && P.b.phase() == PH_RUN);
+	check_same_inputs(P, 3);
+	int wrong = 0, wide = 0;
+	for (size_t f = 3; f < 1900; f++)
+	{
+		if (P.fa.seen[f].first != P.fa.posted[f - 3] || P.fa.seen[f].second != P.fb.posted[f - 3]) wrong++;
+		if (P.fa.seen[f].first > 0xFF || P.fa.seen[f].second > 0xFF) wide++;
+	}
+	CHECKM(wrong == 0, "%d frames with wrong port or delay", wrong);
+	CHECKM(wide > 500, "only %d frames used buttons above bit 7", wide);   // all 12 bits get across
+}
+
+static void test_snes_vs_nes()
+{
+	printf("snes: host SNES, join NES\n");
+	Pair P(3, Timing(), SYS_SNES, SYS_NES);
+	P.run_until([&] { return P.a.failed() && P.b.failed(); }, 20000);
+	CHECKM(P.b.failed() && strstr(P.b.message(), "another console"), "join: %s", P.b.message());
+	CHECK(P.fa.frame == 0 && P.fb.frame == 0);
+}
+
+static void test_snes_settings()
+{
+	printf("snes: settings\n");
+	SnesSettings s {}; s.wram = 1; s.aram = 3;
+	CHECK(check_local(s, 0, 3) == REJ_OK);
+	s.wram = 0; CHECK(check_local(s, 0, 3) == REJ_RAM_CLEAR);    // 9966 is not the same everywhere
+	s.wram = 3; s.aram = 2; CHECK(check_local(s, 0, 3) == REJ_RAM_CLEAR);
+	s.aram = 1; CHECK(check_local(s, 1, 3) == REJ_CHIP);
+	CHECK(check_local(s, 0, 1) == REJ_DELAY);
+	SnesSettings x {}, y {}; y.aclk = 1;
+	CHECK(pack_settings(x) != pack_settings(y));
+	y = x; y.region = 2; CHECK(pack_settings(x) != pack_settings(y));
+}
+
 int main()
 {
 	test_packets();
@@ -508,6 +601,11 @@ int main()
 	test_replay_uses_recorded_delay();
 	test_core_without_netplay();
 	test_bad_local_settings();
+	test_snes_words();
+	test_snes_packets();
+	test_snes_session();
+	test_snes_vs_nes();
+	test_snes_settings();
 
 	if (g_fail) { printf("FAIL: %d of %d checks\n", g_fail, g_checks); return 1; }
 	printf("PASS: %d checks\n", g_checks);

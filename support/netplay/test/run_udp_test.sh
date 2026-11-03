@@ -6,11 +6,13 @@ bin="$here/udp_harness"
 frames="${1:-600}"
 tmp="$(mktemp -d)"
 mkdir -p "$tmp/host" "$tmp/join"
+# NP_SYSTEM=snes: the SNES core (game in roms/SNES on the server, .sfc)
+if [ "${NP_SYSTEM:-}" = snes ]; then sysdir=SNES; ext=sfc; else sysdir=; ext=nes; fi
 
 # NP_SERVER_BIN: meet through a real netplay-server, which also hands out the game
 if [ -n "${NP_SERVER_BIN:-}" ]; then
-	mkdir -p "$tmp/srv/roms"
-	"$bin" makerom "$tmp/srv/roms/game.nes"
+	mkdir -p "$tmp/srv/roms/$sysdir"
+	"$bin" makerom "$tmp/srv/roms/$sysdir/game.$ext"
 	printf 'port=47846\nkey=testkey\nroms=roms\n' > "$tmp/srv/netplay-server.ini"
 	"$NP_SERVER_BIN" -config "$tmp/srv/netplay-server.ini" > "$tmp/server.log" 2>&1 &
 	sp=$!
@@ -31,7 +33,7 @@ h=$(grep RESULT "$tmp/host.log"); j=$(grep RESULT "$tmp/join.log")
 echo "host: $h"
 echo "join: $j"
 hd=${h##*digest=}; jd=${j##*digest=}
-label="udp${NP_OSD:+ (OSD mode)}${NP_SERVER_BIN:+ (server${NP_AUTOJOIN:+, Join same game}${NP_DIRECT:+, direct=$NP_DIRECT}${NP_SAV:+, .sav})}"
+label="udp${NP_SYSTEM:+ $NP_SYSTEM}${NP_OSD:+ (OSD mode)}${NP_SERVER_BIN:+ (server${NP_AUTOJOIN:+, Join same game}${NP_DIRECT:+, direct=$NP_DIRECT}${NP_SAV:+, .sav})}"
 ok=0
 [ $hr -eq 0 ] && [ $jr -eq 0 ] && [ -n "$hd" ] && [ "$hd" = "$jd" ] && ok=1
 # through a server: the path the session took, and the names
@@ -47,7 +49,7 @@ if [ $ok -eq 1 ] && [ -n "${NP_SERVER_BIN:-}" ]; then
 	grep -q "playing with Joinor" "$tmp/host.log" || { echo "host: name of join missing"; ok=0; }
 	grep -q "playing with Par..Host" "$tmp/join.log" || { echo "join: name of host missing"; ok=0; }
 	if [ -z "${NP_AUTOJOIN:-}" ]; then
-		grep -q "room file: Par..Host - game/game.nes" "$tmp/join.log" || { echo "join: room file name"; ok=0; }
+		grep -q "room file: Par..Host - game/game.$ext" "$tmp/join.log" || { echo "join: room file name"; ok=0; }
 	fi
 fi
 if [ $ok -eq 1 ]; then

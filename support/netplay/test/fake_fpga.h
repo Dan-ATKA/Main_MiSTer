@@ -22,42 +22,44 @@ struct FakeFpga
 	Mailbox mb { own };
 
 	int      id;
+	System   sys = SYS_NES;
 	uint32_t frame_ms = 16;
 	uint8_t  state = FS_IDLE, error = 0, sess = 0;
 	uint32_t frame = 0;
 	uint16_t stalls = 0;
 	bool     have0 = false, have1 = false;
-	uint8_t  a1 = 0, a2 = 0, b1 = 0, b2 = 0, cur1 = 0, cur2 = 0;
+	uint16_t a1 = 0, a2 = 0, b1 = 0, b2 = 0, cur1 = 0, cur2 = 0;
 	uint64_t next_tick = 0;
 	uint32_t game = 0x12345678;
 	int      corrupt_crc_at = -1;
 	bool     stalled = false;
-	std::vector<std::pair<uint8_t, uint8_t>> seen;   // inputs per frame
-	std::vector<uint8_t> posted;                     // LOCAL[] per frame
-	std::function<uint8_t(uint64_t)> pad;
+	std::vector<std::pair<uint16_t, uint16_t>> seen; // inputs per frame
+	std::vector<uint16_t> posted;                    // LOCAL[] per frame
+	std::function<uint16_t(uint64_t)> pad;
 
-	explicit FakeFpga(int i) : id(i)
+	explicit FakeFpga(int i, System s = SYS_NES) : id(i), sys(s)
 	{
-		mb.wr(MB_MAGIC, MAGIC_VALUE);
-		pad = [i](uint64_t now) { return (uint8_t)((now / (37 + 11 * i)) * (i ? 0x5B : 0x3D)); };
+		mb.wr(MB_MAGIC, mailbox_magic(sys));
+		uint16_t m = (uint16_t)joy_mask(sys);
+		pad = [i, m](uint64_t now) { return (uint16_t)(((now / (37 + 11 * i)) * (i ? 0x5B5 : 0x3D3)) & m); };
 	}
 
 	void status() { mb.wr(MB_STATUS, (uint64_t)frame << 32 | (uint64_t)state << 24 | (uint64_t)error << 16 | stalls); }
 
-	bool fetch(uint32_t f, uint8_t *p1, uint8_t *p2)
+	bool fetch(uint32_t f, uint16_t *p1, uint16_t *p2)
 	{
 		uint64_t w = mb.rd(ring_off(MB_INPUT, f));
 		uint32_t hi = (uint32_t)(w >> 32), lo = (uint32_t)w;
-		uint32_t tag = (f & 0xFFFF) << 16 | (uint32_t)sess << 8;
-		if ((hi & 0xFFFFFF00) != tag || (lo & 0xFFFFFF00) != tag) return false;
-		*p1 = (uint8_t)lo; *p2 = (uint8_t)hi;
+		uint32_t tag = entry_tag(sys, f, sess), m = joy_mask(sys);
+		if ((hi & ~m) != tag || (lo & ~m) != tag) return false;
+		*p1 = (uint16_t)(lo & m); *p2 = (uint16_t)(hi & m);
 		return true;
 	}
 
-	void post_local(uint32_t f, uint8_t j)
+	void post_local(uint32_t f, uint16_t j)
 	{
 		if (posted.size() == f) posted.push_back(j);
-		uint32_t half = (f & 0xFFFF) << 16 | (uint32_t)sess << 8 | j;
+		uint32_t half = entry_tag(sys, f, sess) | (j & joy_mask(sys));
 		mb.wr(ring_off(MB_LOCAL, f), (uint64_t)half << 32 | half);
 	}
 
@@ -67,10 +69,10 @@ struct FakeFpga
 		mb.wr(ring_off(MB_CRC, f), w);
 	}
 
-	void apply(uint8_t p1, uint8_t p2)
+	void apply(uint16_t p1, uint16_t p2)
 	{
 		cur1 = p1; cur2 = p2;
-		game = game * 31 + (uint32_t)(p1 | p2 << 8) + 1;
+		game = game * 31 + (uint32_t)(p1 | p2 << 16) + 1;
 		seen.push_back({p1, p2});
 	}
 
@@ -111,7 +113,9 @@ struct FakeFpga
 			{
 				if (!have0)
 				{
-					// real core pauses in vblank and resumes a whole frame later
+					// NES: the core pauses in vblank and resumes a whole frame later.
+					// SNES: the core freezes at the tick until the input is there;
+					// modelled the same way here (only the time lost differs).
 					if (!stalled) { stalls++; stalled = true; }
 					next_tick = now + frame_ms;
 					break;

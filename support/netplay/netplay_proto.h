@@ -1,4 +1,4 @@
-// netplay_proto.h — NES netplay: wire format and mailbox layout (SPEC.md 4, 7)
+// netplay_proto.h — NES and SNES netplay: wire format and mailbox layout (SPEC.md 4, 7, 10)
 //
 // Pure data handling with no I/O, so it builds and is unit tested on x86.
 
@@ -11,9 +11,16 @@
 namespace netplay {
 
 // ---------------------------------------------------------------------------
-// DDR3 mailbox, shared with rtl/netplay.sv
+// The two systems. NES keeps protocol version 1 byte for byte (Mesen speaks it);
+// SNES is version 2: a system byte in HELLO and 16-bit input samples.
 
-constexpr uint32_t MB_PHYS       = 0x3C000000;
+enum System : uint8_t { SYS_NES = 0, SYS_SNES = 1 };
+
+// ---------------------------------------------------------------------------
+// DDR3 mailbox, shared with rtl/netplay.sv of each core
+
+constexpr uint32_t MB_PHYS       = 0x3C000000;   // NES
+constexpr uint32_t MB_PHYS_SNES  = 0x3FC00000;   // SNES (SPEC.md 10.3)
 constexpr uint32_t MB_SIZE       = 0x4000;
 
 constexpr uint32_t MB_MAGIC      = 0x0000;
@@ -25,6 +32,10 @@ constexpr uint32_t MB_INPUT      = 0x2000;
 constexpr uint32_t MB_RING       = 256;
 
 constexpr uint64_t MAGIC_VALUE   = 0x313030504E53454EULL;   // "NESNP001"
+constexpr uint64_t MAGIC_SNES    = 0x3130504E53454E53ULL;   // "SNESNP01"
+
+inline uint32_t mailbox_phys(System s) { return s == SYS_SNES ? MB_PHYS_SNES : MB_PHYS; }
+inline uint64_t mailbox_magic(System s) { return s == SYS_SNES ? MAGIC_SNES : MAGIC_VALUE; }
 
 enum FpgaState : uint8_t { FS_IDLE = 0, FS_ARMED = 1, FS_PRIME = 2, FS_RUN = 3, FS_ERROR = 4 };
 enum FpgaError : uint8_t { FE_UNDERRUN = 1, FE_CTRL_DROP = 2, FE_RELOAD = 4 };
@@ -51,16 +62,29 @@ inline uint64_t ctrl_word(bool enable, bool run, uint8_t session)
 
 // INPUT[f]: both 32-bit halves carry the frame tag and session, so a torn
 // 64-bit store is never mistaken for a valid entry.
+//   NES:  {f[15:0], sess[7:0], joy[7:0]}     SNES: {f[11:0], sess[7:0], joy[11:0]}
+inline uint32_t entry_tag(System s, uint32_t frame, uint8_t session)
+{
+	return s == SYS_SNES ? (frame & 0xFFF) << 20 | (uint32_t)session << 12
+	                     : (frame & 0xFFFF) << 16 | (uint32_t)session << 8;
+}
+inline uint32_t joy_mask(System s) { return s == SYS_SNES ? 0xFFF : 0xFF; }
+
+inline uint64_t input_word(System s, uint32_t frame, uint8_t session, uint16_t p1, uint16_t p2)
+{
+	uint32_t tag = entry_tag(s, frame, session);
+	return (uint64_t)(tag | (p2 & joy_mask(s))) << 32 | (tag | (p1 & joy_mask(s)));
+}
 inline uint64_t input_word(uint32_t frame, uint8_t session, uint8_t p1, uint8_t p2)
 {
-	uint32_t tag = (uint32_t)(frame & 0xFFFF) << 16 | (uint32_t)session << 8;
-	return (uint64_t)(tag | p2) << 32 | (tag | p1);
+	return input_word(SYS_NES, frame, session, p1, p2);
 }
 
 // Words that can never decode as valid: tags in the two halves differ.
 constexpr uint64_t INVALID_WORD  = 0xFFFF000000000000ULL;
 
-bool decode_local(uint64_t w, uint32_t frame, uint8_t session, uint8_t *joy);
+bool decode_local(System s, uint64_t w, uint32_t frame, uint8_t session, uint16_t *joy);
+bool decode_local(uint64_t w, uint32_t frame, uint8_t session, uint8_t *joy);   // NES
 bool decode_crc(uint64_t w, uint32_t frame, uint32_t *crc);
 Status decode_status(uint64_t w);
 
@@ -82,6 +106,21 @@ struct Settings
 
 uint32_t pack_settings(const Settings &s);
 
+// The SNES core's settings that change emulation (SPEC.md 10.4)
+struct SnesSettings
+{
+	uint8_t region;        // status [15:14] Video Region: 0 Auto, 1 NTSC, 2 PAL
+	uint8_t header;        // status [3:1] ROM Header
+	uint8_t blend_off;     // status [16] Pseudo Transparency (changes the picture)
+	uint8_t aclk;          // status [30] Audio Clock
+	uint8_t wram;          // status [22:21] Initial WRAM: 1 00FF, 3 FF allowed
+	uint8_t aram;          // status [45:44] Initial ARAM: 1 00FF, 3 FF allowed
+	uint8_t gsu_slowrom;   // status [46] SuperFX FastROM, 1 = No
+	uint8_t sufami_swap;   // status [31]
+};
+
+uint32_t pack_settings(const SnesSettings &s);
+
 // Why a session cannot start, or 0 if it can. Same codes go into HELLO_ACK.
 enum Reject : uint8_t
 {
@@ -96,12 +135,16 @@ enum Reject : uint8_t
 	REJ_SYSTEM,        // Dendy, Vs. System, FDS and NSF are not supported in v1
 	REJ_DELAY,         // delay outside 2..15
 	REJ_BUSY,          // host already has a peer
+	REJ_CHIP,          // SNES: MSU-1, BS-X, a real-time clock or the SPC player
+	REJ_OTHER_SYSTEM,  // the peer runs the other console
 };
 
 const char *reject_text(uint8_t r);
 
 // Checks one side can take part at all (independent of the peer).
 uint8_t check_local(const Settings &s, uint8_t rom_region, uint8_t delay);
+// SNES: rom_ok 0 = supported, 1 = refused chip (REJ_CHIP)
+uint8_t check_local(const SnesSettings &s, uint8_t rom_ok, uint8_t delay);
 
 // rom_region from the iNES header: 0 NTSC, 1 PAL, 2 Dendy/multi, 3 Vs. or not iNES.
 uint8_t rom_region_from_header(const uint8_t *hdr, size_t len, const char *ext);
@@ -114,7 +157,9 @@ void recording_path(char *out, size_t cap, const char *file, const char *rom);
 // UDP packets (all little endian)
 
 constexpr uint32_t PKT_MAGIC     = 0x31504E4E;   // "NNP1"
-constexpr uint8_t  PROTO_VERSION = 1;
+constexpr uint8_t  PROTO_VERSION = 1;            // NES
+constexpr uint8_t  PROTO_VERSION_SNES = 2;       // SNES: HELLO carries the system, inputs are u16
+inline uint8_t proto_version(System s) { return s == SYS_SNES ? PROTO_VERSION_SNES : PROTO_VERSION; }
 constexpr int      MAX_HISTORY   = 16;            // inputs per INPUT packet
 constexpr int      MAX_PACKET    = 128;
 
@@ -123,6 +168,7 @@ enum PacketType : uint8_t { P_HELLO = 1, P_HELLO_ACK = 2, P_START = 3, P_INPUT =
 struct Hello
 {
 	uint8_t  version;
+	uint8_t  system;       // version >= 2 only (otherwise SYS_NES)
 	uint8_t  core_build[16];
 	uint8_t  rom_md5[16];
 	uint8_t  sav_md5[16];
@@ -136,7 +182,7 @@ struct InputRun
 {
 	uint32_t first_frame;
 	uint8_t  count;
-	uint8_t  joy[MAX_HISTORY];
+	uint16_t joy[MAX_HISTORY];   // u8 on the wire for NES, u16 for SNES
 };
 
 struct CrcReport
@@ -159,10 +205,11 @@ struct Packet
 };
 
 // Returns the encoded length, or 0 if the packet does not fit.
-size_t encode(const Packet &p, uint8_t *buf, size_t cap);
+// wide: 16-bit input samples (SNES); NES packets are unchanged.
+size_t encode(const Packet &p, uint8_t *buf, size_t cap, bool wide = false);
 
 // Returns false for anything malformed; never reads past len.
-bool decode(const uint8_t *buf, size_t len, Packet *p);
+bool decode(const uint8_t *buf, size_t len, Packet *p, bool wide = false);
 
 } // namespace netplay
 

@@ -10,13 +10,21 @@ namespace netplay {
 // ---------------------------------------------------------------------------
 // Mailbox
 
-bool decode_local(uint64_t w, uint32_t frame, uint8_t session, uint8_t *joy)
+bool decode_local(System s, uint64_t w, uint32_t frame, uint8_t session, uint16_t *joy)
 {
 	uint32_t hi = (uint32_t)(w >> 32), lo = (uint32_t)w;
-	uint32_t tag = (frame & 0xFFFF) << 16 | (uint32_t)session << 8;
-	if ((hi & 0xFFFFFF00) != tag || (lo & 0xFFFFFF00) != tag) return false;
-	if ((hi & 0xFF) != (lo & 0xFF)) return false;
-	*joy = (uint8_t)lo;
+	uint32_t tag = entry_tag(s, frame, session), m = joy_mask(s);
+	if ((hi & ~m) != tag || (lo & ~m) != tag) return false;
+	if ((hi & m) != (lo & m)) return false;
+	*joy = (uint16_t)(lo & m);
+	return true;
+}
+
+bool decode_local(uint64_t w, uint32_t frame, uint8_t session, uint8_t *joy)
+{
+	uint16_t j;
+	if (!decode_local(SYS_NES, w, frame, session, &j)) return false;
+	*joy = (uint8_t)j;
 	return true;
 }
 
@@ -53,6 +61,18 @@ uint32_t pack_settings(const Settings &s)
 	     | (uint32_t)(s.debug_dots & 1) << 12;
 }
 
+uint32_t pack_settings(const SnesSettings &s)
+{
+	return (uint32_t)(s.region & 3)
+	     | (uint32_t)(s.header & 7) << 2
+	     | (uint32_t)(s.blend_off & 1) << 5
+	     | (uint32_t)(s.aclk & 1) << 6
+	     | (uint32_t)(s.wram & 3) << 7
+	     | (uint32_t)(s.aram & 3) << 9
+	     | (uint32_t)(s.gsu_slowrom & 1) << 11
+	     | (uint32_t)(s.sufami_swap & 1) << 12;
+}
+
 const char *reject_text(uint8_t r)
 {
 	switch (r)
@@ -68,6 +88,8 @@ const char *reject_text(uint8_t r)
 	case REJ_SYSTEM:    return "Only NTSC/PAL cartridges";
 	case REJ_DELAY:     return "Delay must be 2-15";
 	case REJ_BUSY:      return "Host is busy";
+	case REJ_CHIP:      return "Game chip not supported in netplay";
+	case REJ_OTHER_SYSTEM: return "The other player runs another console";
 	default:          return "Rejected";
 	}
 }
@@ -79,6 +101,16 @@ uint8_t check_local(const Settings &s, uint8_t rom_region, uint8_t delay)
 	// System Type: 0 Auto, 1 NTSC, 2 PAL, 3 Dendy, 4 Vs.
 	if (s.sys_type == 3 || s.sys_type >= 4) return REJ_SYSTEM;
 	if (s.sys_type == 0 && rom_region >= 2) return REJ_SYSTEM;
+	return REJ_OK;
+}
+
+uint8_t check_local(const SnesSettings &s, uint8_t rom_ok, uint8_t delay)
+{
+	if (delay < 2 || delay > 15) return REJ_DELAY;
+	// Initial WRAM / ARAM: 0 9966, 1 00FF, 2 55, 3 FF. The patterns are fixed, but
+	// SPEC.md 10.4 allows only the two that are the same on every console.
+	if ((s.wram != 1 && s.wram != 3) || (s.aram != 1 && s.aram != 3)) return REJ_RAM_CLEAR;
+	if (rom_ok) return REJ_CHIP;
 	return REJ_OK;
 }
 
@@ -136,7 +168,7 @@ struct Reader
 
 } // namespace
 
-size_t encode(const Packet &p, uint8_t *buf, size_t cap)
+size_t encode(const Packet &p, uint8_t *buf, size_t cap, bool wide)
 {
 	Writer w{buf, cap, 0, true};
 	w.u32(PKT_MAGIC);
@@ -148,6 +180,7 @@ size_t encode(const Packet &p, uint8_t *buf, size_t cap)
 	case P_HELLO:
 	case P_HELLO_ACK:
 		w.u8(p.hello.version);
+		if (p.hello.version >= 2) w.u8(p.hello.system);
 		w.raw(p.hello.core_build, 16);
 		w.raw(p.hello.rom_md5, 16);
 		w.raw(p.hello.sav_md5, 16);
@@ -167,7 +200,11 @@ size_t encode(const Packet &p, uint8_t *buf, size_t cap)
 		if (p.input.count == 0 || p.input.count > MAX_HISTORY) return 0;
 		w.u32(p.input.first_frame);
 		w.u8(p.input.count);
-		w.raw(p.input.joy, p.input.count);
+		for (int i = 0; i < p.input.count; i++)
+		{
+			if (wide) w.u16(p.input.joy[i]);
+			else w.u8((uint8_t)p.input.joy[i]);
+		}
 		break;
 
 	case P_CRC:
@@ -186,7 +223,7 @@ size_t encode(const Packet &p, uint8_t *buf, size_t cap)
 	return w.ok ? w.n : 0;
 }
 
-bool decode(const uint8_t *buf, size_t len, Packet *p)
+bool decode(const uint8_t *buf, size_t len, Packet *p, bool wide)
 {
 	Reader r{buf, len, 0, true};
 	memset(p, 0, sizeof(*p));
@@ -199,6 +236,7 @@ bool decode(const uint8_t *buf, size_t len, Packet *p)
 	case P_HELLO:
 	case P_HELLO_ACK:
 		p->hello.version = r.u8();
+		p->hello.system = p->hello.version >= 2 ? r.u8() : (uint8_t)SYS_NES;
 		r.raw(p->hello.core_build, 16);
 		r.raw(p->hello.rom_md5, 16);
 		r.raw(p->hello.sav_md5, 16);
@@ -218,7 +256,7 @@ bool decode(const uint8_t *buf, size_t len, Packet *p)
 		p->input.first_frame = r.u32();
 		p->input.count = r.u8();
 		if (!r.ok || p->input.count == 0 || p->input.count > MAX_HISTORY) return false;
-		r.raw(p->input.joy, p->input.count);
+		for (int i = 0; i < p->input.count; i++) p->input.joy[i] = wide ? r.u16() : r.u8();
 		break;
 
 	case P_CRC:
