@@ -132,7 +132,8 @@ int main(int argc, char **argv)
 	        mode, host || server ? "" : "127.0.0.1");
 	if (server)
 		fprintf(f, "server=%s\nkey=%s\nname=%s\ndirect=%s\n", server, key ? key : "",
-		        host ? "P\xc3\xa4r/../Host" : "Join\tor", getenv("NP_DIRECT") ? getenv("NP_DIRECT") : "yes");
+		        getenv("NP_NAME") ? getenv("NP_NAME") : host ? "P\xc3\xa4r/../Host" : "Join\tor",
+		        getenv("NP_DIRECT") ? getenv("NP_DIRECT") : "yes");
 	fclose(f);
 
 	std::string game = std::string("game") + ext;
