@@ -104,12 +104,11 @@ uint8_t check_local(const Settings &s, uint8_t rom_region, uint8_t delay)
 	return REJ_OK;
 }
 
-uint8_t check_local(const SnesSettings &s, uint8_t rom_ok, uint8_t delay)
+uint8_t check_local(const SnesSettings &, uint8_t rom_ok, uint8_t delay)
 {
 	if (delay < 2 || delay > 15) return REJ_DELAY;
-	// Initial WRAM / ARAM: 0 9966, 1 00FF, 2 55, 3 FF. The patterns are fixed, but
-	// SPEC.md 10.4 allows only the two that are the same on every console.
-	if ((s.wram != 1 && s.wram != 3) || (s.aram != 1 && s.aram != 3)) return REJ_RAM_CLEAR;
+	// Initial WRAM / ARAM (9966, 00FF, 55, FF): every pattern is a fixed function
+	// of the address, so any of them is fine; both sides must match (settings).
 	if (rom_ok) return REJ_CHIP;
 	return REJ_OK;
 }

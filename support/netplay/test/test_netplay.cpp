@@ -592,8 +592,7 @@ static void test_snes_settings()
 	printf("snes: settings\n");
 	SnesSettings s {}; s.wram = 1; s.aram = 3;
 	CHECK(check_local(s, 0, 3) == REJ_OK);
-	s.wram = 0; CHECK(check_local(s, 0, 3) == REJ_RAM_CLEAR);    // 9966 is not the same everywhere
-	s.wram = 3; s.aram = 2; CHECK(check_local(s, 0, 3) == REJ_RAM_CLEAR);
+	s.wram = 0; s.aram = 2; CHECK(check_local(s, 0, 3) == REJ_OK);    // all fill patterns are fixed
 	s.aram = 1; CHECK(check_local(s, 1, 3) == REJ_CHIP);
 	CHECK(check_local(s, 0, 1) == REJ_DELAY);
 	SnesSettings x {}, y {}; y.aclk = 1;

@@ -113,8 +113,8 @@ struct SnesSettings
 	uint8_t header;        // status [3:1] ROM Header
 	uint8_t blend_off;     // status [16] Pseudo Transparency (changes the picture)
 	uint8_t aclk;          // status [30] Audio Clock
-	uint8_t wram;          // status [22:21] Initial WRAM: 1 00FF, 3 FF allowed
-	uint8_t aram;          // status [45:44] Initial ARAM: 1 00FF, 3 FF allowed
+	uint8_t wram;          // status [22:21] Initial WRAM: 0 9966, 1 00FF, 2 55, 3 FF
+	uint8_t aram;          // status [45:44] Initial ARAM, same values
 	uint8_t gsu_slowrom;   // status [46] SuperFX FastROM, 1 = No
 	uint8_t sufami_swap;   // status [31]
 };
