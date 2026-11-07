@@ -69,7 +69,9 @@ uint32_t pack_settings(const GbSettings &s)
 	     | (uint32_t)(s.gba_mode & 1) << 6
 	     | (uint32_t)(s.fast_boot & 1) << 7
 	     | (uint32_t)(s.audio_mode & 1) << 8
-	     | (uint32_t)(s.dupe_save & 1) << 9;
+	     | (uint32_t)(s.dupe_save & 1) << 9
+	     | (uint32_t)(s.ext1 & 3) << 10
+	     | (uint32_t)(s.ext2 & 3) << 12;
 }
 
 uint32_t pack_settings(const SnesSettings &s)

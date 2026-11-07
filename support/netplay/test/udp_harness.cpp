@@ -185,14 +185,16 @@ int main(int argc, char **argv)
 			mkdir(sv.c_str(), 0755);
 			sv += std::string("/") + sysdir;
 			mkdir(sv.c_str(), 0755);
-			FILE *s = fopen((sv + "/game.sav").c_str(), "wb");
+			// two games: the .sav is gb2's game's, whichever file a join loads
+			FILE *s = fopen((sv + (two ? "/game2.sav" : "/game.sav")).c_str(), "wb");
 			for (int i = 0; i < 8192; i++) fputc((i * 13) & 0xFF, s);
 			fclose(s);
 		}
 	}
 	else make_rom(getFullPath(game.c_str()));
 	std::string game2 = std::string("game2") + ext;
-	if (two && !server) make_rom(getFullPath(game2.c_str()), 1);
+	if (two && server) game2 = std::string("games/") + sysdir + "/_Netplay/Server games/game2" + ext;
+	else if (two) make_rom(getFullPath(game2.c_str()), 1);
 
 	fpga = new FakeFpga(host ? 0 : 1, gb2p ? SYS_GB2P : snes ? SYS_SNES : SYS_NES);
 	if (gb2p)
@@ -207,8 +209,9 @@ int main(int argc, char **argv)
 	{
 		uint64_t t = now_ms();
 		struct stat st;
-		while (stat(getFullPath(game.c_str()), &st) && now_ms() - t < 10000) { netplay_poll(); usleep(10000); }
-		if (stat(getFullPath(game.c_str()), &st)) { printf("[harness] no game from the server\n"); return 1; }
+		auto missing = [&] { return stat(getFullPath(game.c_str()), &st) || (two && stat(getFullPath(game2.c_str()), &st)); };
+		while (missing() && now_ms() - t < 10000) { netplay_poll(); usleep(10000); }
+		if (missing()) { printf("[harness] no game from the server\n"); return 1; }
 		netplay_poll();
 	}
 	if (server && !host && !autojoin)          // pick the host's room
@@ -229,8 +232,8 @@ int main(int argc, char **argv)
 					{
 						while (dirent *x = readdir(g))
 						{
-							size_t l = strlen(x->d_name);
-							if (l > 4 && !strcmp(x->d_name + l - 4, ext)) pick = std::string(e->d_name) + "/" + x->d_name;
+							size_t l = strlen(x->d_name), el = strlen(ext);
+							if (l > el && !strcmp(x->d_name + l - el, ext)) pick = std::string(e->d_name) + "/" + x->d_name;
 						}
 						closedir(g);
 					}
@@ -239,6 +242,15 @@ int main(int argc, char **argv)
 			}
 		}
 		if (pick.empty()) { printf("[harness] no room in the lobby\n"); return 1; }
+		// two games: wait until both files are in the room's folder
+		for (uint64_t t = now_ms(); two && now_ms() - t < 5000; usleep(10000))
+		{
+			netplay_poll();
+			std::string dir = rooms + "/" + pick.substr(0, pick.rfind('/'));
+			int n = 0;
+			if (DIR *g = opendir(dir.c_str())) { while (dirent *x = readdir(g)) if (x->d_name[0] != '.') n++; closedir(g); }
+			if (n >= 2) break;
+		}
 		printf("[harness] room file: %s\n", pick.c_str());
 		game = std::string("games/") + sysdir + "/_Netplay/Rooms/" + pick;
 	}
@@ -252,12 +264,16 @@ int main(int argc, char **argv)
 	}
 	netplay_note_file("palette.pal", 3, 0);    // a custom palette must not start a session
 	if (gb2p) status6 = 0;
-	netplay_note_file(game.c_str(), 1, 1);
-	if (two)
+	// the index byte Main sends: slot 1, extension number in bits 7:6 (GB2P "GBCGB BIN": .gb = 1)
+	netplay_note_file(game.c_str(), gb2p ? 0x41 : 1, 1);
+	// two games: game 2 into gb2; a join from a room loads only one file of it
+	bool from_room = server && !host && !autojoin;
+	if (two && !from_room)
 	{
-		status6 = 1;                           // game 2 into gb2
+		status6 = 1;
 		netplay_note_file(game2.c_str(), 0x41, 1);
 	}
+	uint32_t status6_user = status6;
 
 	uint64_t t0 = now_ms();
 	while (fpga->frame < want && now_ms() - t0 < 60000)
@@ -287,7 +303,7 @@ int main(int argc, char **argv)
 		// the reloads: game 1 with [6]=0, game 2 with [6]=1 and the .sav, [6] restored
 		std::string expect = two ? "game.gb:0:0,game2.gb:1:1" : "game.gb:0:1";
 		if (loads != expect) { printf("[harness] reloads %s, expected %s\n", loads.c_str(), expect.c_str()); gb_ok = false; }
-		if (status6 != (two ? 1u : 0u)) { printf("[harness] [6] not restored\n"); gb_ok = false; }
+		if (status6 != status6_user) { printf("[harness] [6] not restored\n"); gb_ok = false; }
 		if (fpga->join != !host) { printf("[harness] CTRL[2] %d on the %s\n", fpga->join, host ? "host" : "join"); gb_ok = false; }
 		// the timestamp joins the digest: both sides must send the host's
 		digest = (digest ^ timestamp) * 1099511628211ULL;

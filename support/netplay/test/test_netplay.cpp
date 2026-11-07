@@ -654,15 +654,16 @@ static void test_gb2p_settings()
 	s.system = 0; CHECK(check_local(s, 1, 3) == REJ_SYSTEM);    // a .bin (MegaDuck) cart
 	CHECK(check_local(s, 0, 16) == REJ_DELAY);
 	GbSettings base {};
-	uint32_t seen[8];
-	GbSettings v[7] = {};
+	uint32_t seen[10];
+	GbSettings v[9] = {};
 	v[0].system = 1; v[1].mapper = 4; v[2].extra_spr = 1; v[3].gba_mode = 1;
 	v[4].fast_boot = 1; v[5].audio_mode = 1; v[6].dupe_save = 1;
-	seen[7] = pack_settings(base);
-	for (int i = 0; i < 7; i++)
+	v[7].ext1 = 1; v[8].ext2 = 1;                 // .gb (DMG) vs .gbc (GBC) with System Auto
+	seen[9] = pack_settings(base);
+	for (int i = 0; i < 9; i++)
 	{
 		seen[i] = pack_settings(v[i]);
-		CHECKM(seen[i] != seen[7], "setting %d does not change the packed value", i);
+		CHECKM(seen[i] != seen[9], "setting %d does not change the packed value", i);
 		for (int j = 0; j < i; j++) CHECK(seen[i] != seen[j]);
 	}
 }

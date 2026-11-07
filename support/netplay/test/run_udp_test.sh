@@ -18,6 +18,7 @@ esac
 if [ -n "${NP_SERVER_BIN:-}" ]; then
 	mkdir -p "$tmp/srv/roms/$sysdir"
 	"$bin" makerom "$tmp/srv/roms/$sysdir/game.$ext"
+	[ -n "${NP_TWO:-}" ] && "$bin" makerom "$tmp/srv/roms/$sysdir/game2.$ext" 1
 	printf 'port=47846\nkey=testkey\nroms=roms\n' > "$tmp/srv/netplay-server.ini"
 	"$NP_SERVER_BIN" -config "$tmp/srv/netplay-server.ini" > "$tmp/server.log" 2>&1 &
 	sp=$!
@@ -54,7 +55,13 @@ if [ $ok -eq 1 ] && [ -n "${NP_SERVER_BIN:-}" ]; then
 	grep -q "playing with Joinor" "$tmp/host.log" || { echo "host: name of join missing"; ok=0; }
 	grep -q "playing with Par..Host" "$tmp/join.log" || { echo "join: name of host missing"; ok=0; }
 	if [ -z "${NP_AUTOJOIN:-}" ]; then
-		grep -q "room file: Par..Host - game/game.$ext" "$tmp/join.log" || { echo "join: room file name"; ok=0; }
+		# Game Boy 2P room names keep the extension (it picks GBC or DMG mode)
+		if [ "${NP_SYSTEM:-}" = gb2p ]; then g1=game.$ext g2=game2.$ext; else g1=game g2=game2; fi
+		if [ -n "${NP_TWO:-}" ]; then
+			grep -qE "room file: Par..Host - $g1 \+ $g2/game2?\.$ext" "$tmp/join.log" || { echo "join: room file name"; ok=0; }
+		else
+			grep -q "room file: Par..Host - $g1/game.$ext" "$tmp/join.log" || { echo "join: room file name"; ok=0; }
+		fi
 	fi
 fi
 if [ $ok -eq 1 ]; then
@@ -63,5 +70,5 @@ if [ $ok -eq 1 ]; then
 	exit 0
 fi
 echo "FAIL $label (logs in $tmp)"
-tail -20 "$tmp/host.log" "$tmp/join.log" ${NP_SERVER_BIN:+"$tmp/server.log"}
+tail -n 20 "$tmp/host.log" "$tmp/join.log" ${NP_SERVER_BIN:+"$tmp/server.log"}
 exit 1

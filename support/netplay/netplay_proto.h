@@ -120,6 +120,8 @@ struct GbSettings
 	uint8_t fast_boot;     // status [42]
 	uint8_t audio_mode;    // status [43] Accurate / No Pops
 	uint8_t dupe_save;     // status [11] Dupe Save to GB 2
+	uint8_t ext1, ext2;    // extension number of game 1 and 2 (index byte bits 7:6: GBC 0, GB 1, BIN 2):
+	                       // with System Auto the extension picks GBC or DMG mode
 };
 
 uint32_t pack_settings(const GbSettings &s);

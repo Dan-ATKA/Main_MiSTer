@@ -25,7 +25,11 @@ test: test_netplay udp_harness
 	  NP_SERVER_BIN=$$srv NP_SAV=1 ./run_udp_test.sh && \
 	  NP_SYSTEM=snes NP_SERVER_BIN=$$srv ./run_udp_test.sh && \
 	  NP_SYSTEM=snes NP_SERVER_BIN=$$srv NP_AUTOJOIN=1 ./run_udp_test.sh && \
-	  NP_SYSTEM=snes NP_SERVER_BIN=$$srv NP_SAV=1 ./run_udp_test.sh; \
+	  NP_SYSTEM=snes NP_SERVER_BIN=$$srv NP_SAV=1 ./run_udp_test.sh && \
+	  NP_SYSTEM=gb2p NP_SERVER_BIN=$$srv ./run_udp_test.sh && \
+	  NP_SYSTEM=gb2p NP_TWO=1 NP_SERVER_BIN=$$srv ./run_udp_test.sh && \
+	  NP_SYSTEM=gb2p NP_TWO=1 NP_SERVER_BIN=$$srv NP_AUTOJOIN=1 ./run_udp_test.sh && \
+	  NP_SYSTEM=gb2p NP_TWO=1 NP_SERVER_BIN=$$srv NP_SAV=1 ./run_udp_test.sh; \
 	else echo "SKIP udp (server): build it with server/build.sh"; fi
 
 test_netplay: $(ENGINE) test_netplay.cpp $(HDRS)
