@@ -172,10 +172,8 @@ int main(int argc, char **argv)
 	std::string game = std::string("game") + ext;
 	if (server)
 	{
-		std::string d = getFullPath("games");
-		mkdir(d.c_str(), 0755);
-		d += std::string("/") + sysdir;
-		mkdir(d.c_str(), 0755);
+		// no games/<core> folder here: netplay_start() must create it (a core
+		// never used before on a friend's MiSTer)
 		game = std::string("games/") + sysdir + "/_Netplay/Server games/game" + ext;
 		// NP_SAV: the same battery save on both sides, under the game's name. A
 		// join from Rooms must look for it there too, or the host refuses it.

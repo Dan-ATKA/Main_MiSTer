@@ -1424,6 +1424,11 @@ static void server_games_start()
 	np_dir = games_root + "/_Netplay";
 	games_dir = np_dir + "/Server games";
 	rooms_dir = np_dir + "/Rooms";
+	// the core's games folder may not exist yet (a core never used before,
+	// e.g. GAMEBOY2P on a friend's MiSTer): create the whole path
+	for (size_t i = 1; i < games_root.size(); i++)
+		if (games_root[i] == '/') mkdir(games_root.substr(0, i).c_str(), 0755);
+	mkdir(games_root.c_str(), 0755);
 	mkdir(np_dir.c_str(), 0755);
 	umount2(np_dir.c_str(), MNT_DETACH);          // a RAM folder left over from a crash
 	srv_mounted = !mount("tmpfs", np_dir.c_str(), "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=48m,mode=0755");
