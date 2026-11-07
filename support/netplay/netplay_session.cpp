@@ -96,6 +96,9 @@ void Session::send_hello(uint8_t type, uint8_t accept, uint8_t reason, uint8_t v
 	memcpy(p.hello.core_build, info_.core_build, 16);
 	memcpy(p.hello.rom_md5, info_.rom_md5, 16);
 	memcpy(p.hello.sav_md5, info_.sav_md5, 16);
+	memcpy(p.hello.rom2_md5, info_.rom2_md5, 16);
+	memcpy(p.hello.boot_md5, info_.boot_md5, 16);
+	p.hello.rtc_time = info_.rtc_time;
 	p.hello.settings = packed_settings();
 	p.hello.delay = delay_;
 	p.hello.accept = accept;
@@ -105,19 +108,26 @@ void Session::send_hello(uint8_t type, uint8_t accept, uint8_t reason, uint8_t v
 
 uint32_t Session::packed_settings() const
 {
-	return sys() == SYS_SNES ? pack_settings(info_.snes) : pack_settings(info_.settings);
+	switch (sys())
+	{
+	case SYS_SNES: return pack_settings(info_.snes);
+	case SYS_GB2P: return pack_settings(info_.gb);
+	default:       return pack_settings(info_.settings);
+	}
 }
 
 uint8_t Session::compare_peer(const Hello &h) const
 {
-	if (h.version != PROTO_VERSION && h.version != PROTO_VERSION_SNES) return REJ_PROTOCOL;
+	if (h.version < PROTO_VERSION || h.version > PROTO_VERSION_GB2P) return REJ_PROTOCOL;
 	uint8_t peer_sys = h.version >= 2 ? h.system : (uint8_t)SYS_NES;
 	if (peer_sys != sys()) return REJ_OTHER_SYSTEM;
 	if (h.version != proto_version(sys())) return REJ_PROTOCOL;
 	if (memcmp(h.core_build, info_.core_build, 16)) return REJ_CORE;
 	if (memcmp(h.rom_md5, info_.rom_md5, 16)) return REJ_ROM;
+	if (sys() == SYS_GB2P && memcmp(h.rom2_md5, info_.rom2_md5, 16)) return REJ_ROM;
 	if (memcmp(h.sav_md5, info_.sav_md5, 16)) return REJ_SAV;
 	if (h.settings != packed_settings()) return REJ_SETTINGS;
+	if (sys() == SYS_GB2P && memcmp(h.boot_md5, info_.boot_md5, 16)) return REJ_SETTINGS;
 	return REJ_OK;
 }
 
@@ -148,6 +158,7 @@ void Session::step(uint64_t now)
 		}
 		{
 			uint8_t r = sys() == SYS_SNES ? check_local(info_.snes, info_.rom_region, delay_)
+			          : sys() == SYS_GB2P ? check_local(info_.gb, info_.rom_region, delay_)
 			                              : check_local(info_.settings, info_.rom_region, delay_);
 			if (r != REJ_OK)
 			{
@@ -245,9 +256,10 @@ void Session::handle_packet(uint64_t now, const Packet &p)
 			if (r == REJ_OK && (p.hello.delay < 2 || p.hello.delay > 15)) r = REJ_DELAY;
 			if (r != REJ_OK)
 			{
-				// in the peer's own format, so a version 1 peer (NES, Mesen)
-				// can read why instead of timing out
-				send_hello(P_HELLO_ACK, 0, r, p.hello.version == PROTO_VERSION ? PROTO_VERSION : 0);
+				// in the peer's own format, so a version 1 peer (NES, Mesen) or
+				// an older build can read why instead of timing out
+				uint8_t v = p.hello.version;
+				send_hello(P_HELLO_ACK, 0, r, v >= PROTO_VERSION && v <= PROTO_VERSION_GB2P ? v : 0);
 				say("Netplay: player 2 rejected: %s", reject_text(r));
 				return;
 			}
@@ -270,6 +282,7 @@ void Session::handle_packet(uint64_t now, const Packet &p)
 			net_->lock_peer();
 			sess_ = p.session;
 			delay_ = p.hello.delay;          // the host's delay wins
+			rtc_time_ = p.hello.rtc_time;    // and its clock (Game Boy 2P cart RTC)
 			t_rx_ = now;
 			arm(now);
 		}
@@ -323,6 +336,10 @@ void Session::handle_packet(uint64_t now, const Packet &p)
 
 void Session::arm(uint64_t now)
 {
+	if (mode_ != M_JOIN) rtc_time_ = info_.rtc_time;
+	// a replay starts the cart RTC where the recording did
+	if (mode_ == M_REPLAY && rec_ && sys() == SYS_GB2P) rtc_time_ = rec_->rtc_time;
+	if (mode_ == M_RECORD && rec_) rec_->rtc_time = rtc_time_;
 	for (uint32_t i = 0; i < MB_RING; i++)
 	{
 		// INVALID_WORD, not 0: a zero CRC word decodes as a valid CRC[0] = 0.
@@ -330,7 +347,7 @@ void Session::arm(uint64_t now)
 		mb_.wr(MB_CRC + i * 8, INVALID_WORD);
 		mb_.wr(MB_INPUT + i * 8, INVALID_WORD);
 	}
-	mb_.wr(MB_CTRL, ctrl_word(true, false, sess_));
+	mb_.wr(MB_CTRL, ctrl_word(true, false, sess_, plays_gb2()));
 	phase_ = PH_ARM;
 	t_phase_ = now;
 	say("Netplay: arming core");
@@ -346,7 +363,7 @@ void Session::reload_done(uint64_t now)
 
 void Session::start_run(uint64_t now)
 {
-	mb_.wr(MB_CTRL, ctrl_word(true, true, sess_));
+	mb_.wr(MB_CTRL, ctrl_word(true, true, sess_, plays_gb2()));
 	phase_ = PH_RUN;
 	t_rx_ = now;
 	t_input_ = 0;

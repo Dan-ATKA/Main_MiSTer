@@ -7,7 +7,12 @@ frames="${1:-600}"
 tmp="$(mktemp -d)"
 mkdir -p "$tmp/host" "$tmp/join"
 # NP_SYSTEM=snes: the SNES core (game in roms/SNES on the server, .sfc)
-if [ "${NP_SYSTEM:-}" = snes ]; then sysdir=SNES; ext=sfc; else sysdir=; ext=nes; fi
+# NP_SYSTEM=gb2p: Game Boy 2P (roms/GB, .gb), NP_TWO=1 with two games
+case "${NP_SYSTEM:-}" in
+	snes) sysdir=SNES; ext=sfc ;;
+	gb2p) sysdir=GB; ext=gb ;;
+	*)    sysdir=; ext=nes ;;
+esac
 
 # NP_SERVER_BIN: meet through a real netplay-server, which also hands out the game
 if [ -n "${NP_SERVER_BIN:-}" ]; then
@@ -33,7 +38,7 @@ h=$(grep RESULT "$tmp/host.log"); j=$(grep RESULT "$tmp/join.log")
 echo "host: $h"
 echo "join: $j"
 hd=${h##*digest=}; jd=${j##*digest=}
-label="udp${NP_SYSTEM:+ $NP_SYSTEM}${NP_OSD:+ (OSD mode)}${NP_SERVER_BIN:+ (server${NP_AUTOJOIN:+, Join same game}${NP_DIRECT:+, direct=$NP_DIRECT}${NP_SAV:+, .sav})}"
+label="udp${NP_SYSTEM:+ $NP_SYSTEM}${NP_TWO:+ (two games)}${NP_OSD:+ (OSD mode)}${NP_SERVER_BIN:+ (server${NP_AUTOJOIN:+, Join same game}${NP_DIRECT:+, direct=$NP_DIRECT}${NP_SAV:+, .sav})}"
 ok=0
 [ $hr -eq 0 ] && [ $jr -eq 0 ] && [ -n "$hd" ] && [ "$hd" = "$jd" ] && ok=1
 # through a server: the path the session took, and the names

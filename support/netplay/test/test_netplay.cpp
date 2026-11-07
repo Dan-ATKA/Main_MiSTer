@@ -76,8 +76,10 @@ static LocalInfo make_info(System sys = SYS_NES)
 	li.system = sys;
 	li.snes.wram = 1;
 	li.snes.aram = 3;
-	memcpy(li.core_build, sys == SYS_SNES ? "SNES_20261103___" : "NES_20261030____", 16);
+	memcpy(li.core_build, sys == SYS_SNES ? "SNES_20261103___" : sys == SYS_GB2P ? "GAMEBOY2P_261107" : "NES_20261030____", 16);
 	memset(li.rom_md5, 0xAB, 16);
+	memset(li.rom2_md5, 0xCD, 16);
+	li.rtc_time = 1800000000u;
 	li.settings.ram_clear = 1;
 	li.settings.cheats_off = 1;
 	li.settings.sys_type = 0;
@@ -600,6 +602,175 @@ static void test_snes_settings()
 	y = x; y.region = 2; CHECK(pack_settings(x) != pack_settings(y));
 }
 
+// ---------------------------------------------------------------------------
+// Game Boy 2P (SPEC.md 11)
+
+static void test_gb2p_words()
+{
+	printf("gb2p: mailbox words and CTRL\n");
+	CHECK(input_word(SYS_GB2P, 7, 0x5A, 0x81, 0x42) == input_word(7, 0x5A, 0x81, 0x42));   // as NES
+	CHECK(input_word(SYS_GB2P, 7, 0x5A, 0x181, 0) == input_word(7, 0x5A, 0x81, 0));       // 8 bits
+	CHECK(mailbox_phys(SYS_GB2P) == 0x3C000000);
+	CHECK(mailbox_magic(SYS_GB2P) == 0x3130504E50324247ULL);   // "GB2PNP01" as rtl/netplay.sv
+	CHECK(ctrl_word(true, true, 9, true) == (0x4C525443ULL << 32 | 9 << 8 | 7));
+	CHECK(ctrl_word(true, false, 9) == (0x4C525443ULL << 32 | 9 << 8 | 1));
+	CHECK(ctrl_word(false, true, 9, true) == 0);
+}
+
+static void test_gb2p_packets()
+{
+	printf("gb2p: packets\n");
+	uint8_t buf[MAX_PACKET];
+	Packet h {}, q;
+	h.type = P_HELLO_ACK; h.session = 3; h.hello.version = PROTO_VERSION_GB2P; h.hello.system = SYS_GB2P;
+	memset(h.hello.rom_md5, 1, 16); memset(h.hello.sav_md5, 2, 16);
+	memset(h.hello.rom2_md5, 3, 16); memset(h.hello.boot_md5, 4, 16);
+	h.hello.rtc_time = 0x89ABCDEF; h.hello.settings = 0x155; h.hello.delay = 5; h.hello.accept = 1;
+	size_t n = encode(h, buf, sizeof(buf));
+	CHECK(n == 4 + 2 + 1 + 1 + 48 + 32 + 4 + 4 + 1 + 2 && buf[7] == SYS_GB2P);
+	// rom2_md5, boot_md5, rtc_time right after sav_md5
+	CHECK(buf[56] == 3 && buf[72] == 4 && buf[88] == 0xEF && buf[91] == 0x89);
+	CHECK(decode(buf, n, &q) && q.hello.version == 3 && q.hello.system == SYS_GB2P
+	      && q.hello.rom2_md5[15] == 3 && q.hello.boot_md5[0] == 4 && q.hello.rtc_time == 0x89ABCDEF
+	      && q.hello.settings == 0x155 && q.hello.delay == 5 && q.hello.accept == 1);
+	CHECK(!decode(buf, n - 1, &q));               // truncated
+	h.hello.version = PROTO_VERSION_SNES;         // a version 2 HELLO has none of them
+	CHECK(encode(h, buf, sizeof(buf)) == 4 + 2 + 1 + 1 + 48 + 4 + 1 + 2);
+
+	Packet p {};
+	p.type = P_INPUT; p.session = 7; p.input.first_frame = 9; p.input.count = 2;
+	p.input.joy[0] = 0xFF; p.input.joy[1] = 0x01;
+	n = encode(p, buf, sizeof(buf), wide_input(SYS_GB2P));
+	CHECK(n == 4 + 2 + 4 + 1 + 2 * 2);            // u16 samples, as SNES
+}
+
+static void test_gb2p_settings()
+{
+	printf("gb2p: settings\n");
+	GbSettings s {};
+	CHECK(check_local(s, 0, 3) == REJ_OK);
+	s.system = 2; CHECK(check_local(s, 0, 3) == REJ_OK);
+	s.system = 3; CHECK(check_local(s, 0, 3) == REJ_SYSTEM);    // MegaDuck
+	s.system = 0; CHECK(check_local(s, 1, 3) == REJ_SYSTEM);    // a .bin (MegaDuck) cart
+	CHECK(check_local(s, 0, 16) == REJ_DELAY);
+	GbSettings base {};
+	uint32_t seen[8];
+	GbSettings v[7] = {};
+	v[0].system = 1; v[1].mapper = 4; v[2].extra_spr = 1; v[3].gba_mode = 1;
+	v[4].fast_boot = 1; v[5].audio_mode = 1; v[6].dupe_save = 1;
+	seen[7] = pack_settings(base);
+	for (int i = 0; i < 7; i++)
+	{
+		seen[i] = pack_settings(v[i]);
+		CHECKM(seen[i] != seen[7], "setting %d does not change the packed value", i);
+		for (int j = 0; j < i; j++) CHECK(seen[i] != seen[j]);
+	}
+}
+
+static void test_gb2p_session()
+{
+	printf("gb2p: session over a lossy link\n");
+	Pair P(3, Timing(), SYS_GB2P, SYS_GB2P);
+	LocalInfo jb = make_info(SYS_GB2P);
+	jb.rtc_time = 1700000000u;                    // the join's clock is off: the host's wins
+	P.b.set_local(jb);
+	rng_state = 777;
+	P.net.loss_pct = 5; P.net.delay_ms = 30; P.net.jitter_ms = 10;
+	bool ok = P.run_until([&] { return P.fa.frame >= 2000 && P.fb.frame >= 2000; }, 120000);
+	CHECKM(ok, "did not reach 2000 frames: A %s / B %s", P.a.message(), P.b.message());
+	check_same_inputs(P, 3);
+	int wrong = 0;
+	for (size_t f = 3; f < 1900; f++)
+		if (P.fa.seen[f].first != P.fa.posted[f - 3] || P.fa.seen[f].second != P.fb.posted[f - 3]) wrong++;
+	CHECKM(wrong == 0, "%d frames with wrong port or delay", wrong);
+	CHECKM(!P.fa.join && P.fb.join, "CTRL[2]: host %d join %d", P.fa.join, P.fb.join);
+	CHECKM(P.a.rtc_time() == 1800000000u && P.b.rtc_time() == 1800000000u, "rtc host %u join %u", P.a.rtc_time(), P.b.rtc_time());
+}
+
+static void test_gb2p_rejects()
+{
+	printf("gb2p: second ROM, boot ROM, other console\n");
+	{
+		Pair P(3, Timing(), SYS_GB2P, SYS_GB2P);
+		LocalInfo jb = make_info(SYS_GB2P);
+		jb.rom2_md5[0] ^= 1;
+		P.b.set_local(jb);
+		P.run_until([&] { return P.b.failed(); }, 20000);
+		CHECKM(P.b.failed() && strstr(P.b.message(), "Different ROM"), "rom2: %s", P.b.message());
+	}
+	{
+		Pair P(3, Timing(), SYS_GB2P, SYS_GB2P);
+		LocalInfo jb = make_info(SYS_GB2P);
+		jb.boot_md5[3] = 9;
+		P.b.set_local(jb);
+		P.run_until([&] { return P.b.failed(); }, 20000);
+		CHECKM(P.b.failed() && strstr(P.b.message(), "settings"), "boot: %s", P.b.message());
+	}
+	{
+		Pair P(3, Timing(), SYS_GB2P, SYS_GB2P);
+		LocalInfo jb = make_info(SYS_GB2P);
+		jb.gb.dupe_save = 1;
+		P.b.set_local(jb);
+		P.run_until([&] { return P.b.failed(); }, 20000);
+		CHECKM(P.b.failed() && strstr(P.b.message(), "settings"), "settings: %s", P.b.message());
+	}
+	for (System other : { SYS_NES, SYS_SNES })
+	{
+		// GB2P host, older-protocol join: refused in the join's own format
+		Pair P(3, Timing(), SYS_GB2P, other);
+		int acks = 0, own_format = 0;
+		size_t want = other == SYS_NES ? 4 + 2 + 1 + 48 + 4 + 1 + 2 : 4 + 2 + 1 + 1 + 48 + 4 + 1 + 2;
+		P.net.drop_if = [&](int from, const uint8_t *b, size_t n) {
+			if (from == 0 && n > 6 && b[4] == P_HELLO_ACK) { acks++; if (n == want && b[n - 1] == REJ_OTHER_SYSTEM) own_format++; }
+			return false;
+		};
+		P.run_until([&] { return P.b.failed(); }, 20000);
+		CHECKM(acks > 0 && acks == own_format, "join %d: %d of %d refusals in its format", other, own_format, acks);
+		CHECKM(P.b.failed() && strstr(P.b.message(), "another console"), "join %d: %s", other, P.b.message());
+	}
+	{
+		Pair P(3, Timing(), SYS_SNES, SYS_GB2P);       // the other way round
+		P.run_until([&] { return P.b.failed(); }, 20000);
+		CHECKM(P.b.failed() && strstr(P.b.message(), "another console"), "SNES host: %s", P.b.message());
+		CHECK(P.fa.frame == 0 && P.fb.frame == 0);
+	}
+}
+
+static void test_gb2p_record_replay()
+{
+	printf("gb2p: record and replay\n");
+	Recording rec;
+	rec.system = SYS_GB2P;
+	FakeFpga f1(0, SYS_GB2P);
+	Session r(M_RECORD, 4, f1.mb, nullptr, &rec, 9);
+	r.set_local(make_info(SYS_GB2P));
+	uint64_t now = 0;
+	while (f1.frame < 600 && now < 60000)
+	{
+		now++;
+		f1.step(now); r.step(now);
+		if (r.reload_requested() && now % 40 == 0) r.reload_done(now);
+	}
+	r.stop(now, "done");
+	CHECK(f1.frame >= 600 && !f1.join && rec.crc.size() >= 590 && r.rtc_time() == 1800000000u && rec.rtc_time == 1800000000u);
+
+	FakeFpga f2(0, SYS_GB2P);
+	f2.pad = [](uint64_t) { return (uint16_t)0x55; };   // the recording replaces the pad
+	Session p(M_REPLAY, 2, f2.mb, nullptr, &rec, 9);
+	LocalInfo later = make_info(SYS_GB2P);
+	later.rtc_time = 1900000000u;                 // replayed later: the recording's clock wins
+	p.set_local(later);
+	now = 0;
+	while (p.phase() != PH_DONE && now < 60000)
+	{
+		now++;
+		f2.step(now); p.step(now);
+		if (p.reload_requested() && now % 40 == 0) p.reload_done(now);
+	}
+	CHECKM(!p.failed() && strstr(p.message(), "replay OK"), "replay: %s", p.message());
+	CHECKM(p.rtc_time() == 1800000000u, "replay rtc %u", p.rtc_time());
+}
+
 int main()
 {
 	test_packets();
@@ -625,6 +796,12 @@ int main()
 	test_snes_vs_nes();
 	test_nes_join_snes_host();
 	test_snes_settings();
+	test_gb2p_words();
+	test_gb2p_packets();
+	test_gb2p_settings();
+	test_gb2p_session();
+	test_gb2p_rejects();
+	test_gb2p_record_replay();
 
 	if (g_fail) { printf("FAIL: %d of %d checks\n", g_fail, g_checks); return 1; }
 	printf("PASS: %d checks\n", g_checks);

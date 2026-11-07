@@ -25,6 +25,7 @@ struct FakeFpga
 	System   sys = SYS_NES;
 	uint32_t frame_ms = 16;
 	uint8_t  state = FS_IDLE, error = 0, sess = 0;
+	bool     join = false;                  // Game Boy 2P: CTRL[2] latched when armed
 	uint32_t frame = 0;
 	uint16_t stalls = 0;
 	bool     have0 = false, have1 = false;
@@ -85,7 +86,7 @@ struct FakeFpga
 		switch (state)
 		{
 		case FS_IDLE:
-			if (en) { state = FS_ARMED; sess = (uint8_t)(ctrl >> 8); frame = 0; error = 0; stalls = 0; have0 = have1 = false; status(); }
+			if (en) { state = FS_ARMED; sess = (uint8_t)(ctrl >> 8); join = (ctrl >> 2) & 1; frame = 0; error = 0; stalls = 0; have0 = have1 = false; status(); }
 			break;
 		case FS_ARMED:
 			if (!en) { state = FS_IDLE; status(); }

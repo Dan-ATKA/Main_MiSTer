@@ -1648,7 +1648,7 @@ void user_io_init(const char *path, const char *xml)
 				if (is_next()) next_enet_start();
 				// before the boot ROMs: the Sun-2's ID PROM goes in while it is held in reset
 				if (is_sun_family()) sun_enet_start();
-				netplay_start();   // NES and SNES only; reads netplay.ini
+				netplay_start();   // NES, SNES and Game Boy 2P only; reads netplay.ini
 				if (is_hp9k_family()) hp9k_enet_start();
 				if (is_sgi_family()) sgi_enet_start();
 

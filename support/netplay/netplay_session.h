@@ -1,4 +1,4 @@
-// netplay_session.h — NES and SNES netplay session engine (SPEC.md 3, 4, 7, 10)
+// netplay_session.h — NES, SNES and Game Boy 2P netplay session engine (SPEC.md 3, 4, 7, 10, 11)
 //
 // Single-threaded and free of OS calls: the mailbox is a plain pointer and
 // the network sits behind Transport, so the whole engine runs in the x86
@@ -50,9 +50,14 @@ struct LocalInfo
 	uint8_t  core_build[16];
 	uint8_t  rom_md5[16];
 	uint8_t  sav_md5[16];
+	uint8_t  rom2_md5[16];      // Game Boy 2P: gb2's ROM (= rom_md5 for one game)
+	uint8_t  boot_md5[16];      // Game Boy 2P: the loaded boot ROMs, zeros for none
+	uint32_t rtc_time;          // Game Boy 2P: this side's time for the cart RTC
 	Settings settings;          // NES
 	SnesSettings snes;          // SNES
-	uint8_t  rom_region;        // NES: see rom_region_from_header(); SNES: 0 supported, 1 refused chip
+	GbSettings gb;              // Game Boy 2P
+	uint8_t  rom_region;        // NES: see rom_region_from_header(); SNES: 0 supported, 1 refused chip;
+	                            // Game Boy 2P: 0 supported, 1 MegaDuck
 };
 
 // Record/replay data: one controller sample and one CRC per frame.
@@ -60,6 +65,7 @@ struct Recording
 {
 	uint8_t               delay = 0;   // input delay the recording was made with
 	System                system = SYS_NES;
+	uint32_t              rtc_time = 0;   // Game Boy 2P: the cart RTC's start time
 	std::vector<uint16_t> joy;
 	std::vector<uint32_t> crc;
 };
@@ -100,6 +106,9 @@ public:
 	uint16_t stalls()      const { return stalls_; }
 	uint8_t  session_id()  const { return sess_; }
 	uint8_t  delay()       const { return delay_; }
+	// Game Boy 2P: the cart RTC's start time both sides use (the host's), valid
+	// once the session has armed; the main thread sends it before the reload.
+	uint32_t rtc_time()    const { return rtc_time_; }
 
 private:
 	static constexpr uint32_t WIN = 1024;   // frames of history kept per stream
@@ -119,7 +128,8 @@ private:
 	void run(uint64_t now);
 	void put_crc(Slot32 *ring, uint32_t f, uint32_t v, uint64_t now);
 	System sys() const { return info_.system; }
-	bool   wide() const { return info_.system == SYS_SNES; }
+	bool   wide() const { return wide_input(info_.system); }
+	bool   plays_gb2() const { return info_.system == SYS_GB2P && mode_ == M_JOIN; }
 	uint32_t packed_settings() const;
 
 	Mode       mode_;
@@ -134,6 +144,7 @@ private:
 	LocalInfo  info_ {};
 	uint8_t    sess_ = 0;
 	uint8_t    seed_;
+	uint32_t   rtc_time_ = 0;
 	bool       failed_ = false;
 	bool       reload_req_ = false;
 	bool       peer_started_ = false;

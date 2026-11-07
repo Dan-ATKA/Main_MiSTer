@@ -1,4 +1,4 @@
-// netplay.cpp — NES and SNES lockstep netplay, Main_MiSTer integration (SPEC.md 7, 10)
+// netplay.cpp — NES, SNES and Game Boy 2P lockstep netplay, Main_MiSTer integration (SPEC.md 7, 10, 11)
 //
 // Threading: everything that touches SPI or the OSD (status bits, ROM reload,
 // Info boxes) runs on the main thread in netplay_poll()/netplay_note_file().
@@ -36,6 +36,7 @@
 #include "../../shmem.h"
 #include "../../file_io.h"
 #include "../../menu.h"
+#include "../../spi.h"
 #include "md5.h"
 #include "../snes/snes.h"
 
@@ -244,6 +245,8 @@ struct ServerReg
 	char room[17];           // host: its random id; join: the room's id or "*"
 	char core[16];
 	uint8_t md5[16];
+	bool two;                // Game Boy 2P with two games: md5b follows md5 (64 hex digits)
+	uint8_t md5b[16];
 	char game[81];
 };
 
@@ -320,6 +323,7 @@ public:
 		snprintf(game_, sizeof(game_), "%s", r.game);
 		md5_.clear();
 		for (int i = 0; i < 16; i++) { char x[3]; snprintf(x, sizeof(x), "%02x", r.md5[i]); md5_ += x; }
+		if (r.two) for (int i = 0; i < 16; i++) { char x[3]; snprintf(x, sizeof(x), "%02x", r.md5b[i]); md5_ += x; }
 		build_reg();
 		register_now(0);
 		return true;
@@ -558,9 +562,10 @@ private:
 
 // ---------------------------------------------------------------------------
 // Recordings (.npr): "NPR2", rom md5[16], u8 delay, u32 frames, joy[frames], u32 crcs, crc[crcs]   (NES)
-//                   "NPR3", rom md5[16], u8 delay, u8 system, u32 frames, u16 joy[frames], u32 crcs, crc[crcs]
+//                   "NPR3", rom md5[16], u8 delay, u8 system, [rom2 md5[16], u32 rtc_time], u32 frames, u16 joy[frames], u32 crcs, crc[crcs]
+//                   (SNES; Game Boy 2P with the bracketed fields)
 
-static bool save_recording(const char *path, const Recording &r, const uint8_t *md5)
+static bool save_recording(const char *path, const Recording &r, const uint8_t *md5, const uint8_t *md5b)
 {
 	// the folder may not exist yet (first recording)
 	std::string dir = path;
@@ -570,19 +575,21 @@ static bool save_recording(const char *path, const Recording &r, const uint8_t *
 	FILE *f = fopen(path, "wb");
 	if (!f) return false;
 	uint32_t n = (uint32_t)r.joy.size(), m = (uint32_t)r.crc.size();
-	bool wide = r.system == SYS_SNES;
+	bool wide = r.system != SYS_NES;
 	uint8_t sys = r.system;
 	std::vector<uint8_t> narrow;
 	if (!wide) for (uint16_t j : r.joy) narrow.push_back((uint8_t)j);
 	bool ok = fwrite(wide ? "NPR3" : "NPR2", 4, 1, f) == 1 && fwrite(md5, 16, 1, f) == 1
-	       && fwrite(&r.delay, 1, 1, f) == 1 && (!wide || fwrite(&sys, 1, 1, f) == 1) && fwrite(&n, 4, 1, f) == 1
+	       && fwrite(&r.delay, 1, 1, f) == 1 && (!wide || fwrite(&sys, 1, 1, f) == 1)
+	       && (r.system != SYS_GB2P || (fwrite(md5b, 16, 1, f) == 1 && fwrite(&r.rtc_time, 4, 1, f) == 1))
+	       && fwrite(&n, 4, 1, f) == 1
 	       && (!n || (wide ? fwrite(r.joy.data(), 2 * n, 1, f) : fwrite(narrow.data(), n, 1, f)) == 1)
 	       && fwrite(&m, 4, 1, f) == 1 && (!m || fwrite(r.crc.data(), 4 * m, 1, f) == 1);
 	fclose(f);
 	return ok;
 }
 
-static bool load_recording(const char *path, Recording *r, uint8_t *md5)
+static bool load_recording(const char *path, Recording *r, uint8_t *md5, uint8_t *md5b)
 {
 	FILE *f = fopen(path, "rb");
 	if (!f) return false;
@@ -593,8 +600,10 @@ static bool load_recording(const char *path, Recording *r, uint8_t *md5)
 	bool wide = ok && magic[3] == '3';
 	ok = ok && fread(md5, 16, 1, f) == 1
 	       && fread(&r->delay, 1, 1, f) == 1 && r->delay >= 2 && r->delay <= 15
-	       && (!wide || (fread(&sys, 1, 1, f) == 1 && sys == SYS_SNES))
+	       && (!wide || (fread(&sys, 1, 1, f) == 1 && (sys == SYS_SNES || sys == SYS_GB2P)))
+	       && (sys != SYS_GB2P || (fread(md5b, 16, 1, f) == 1 && fread(&r->rtc_time, 4, 1, f) == 1))
 	       && fread(&n, 4, 1, f) == 1 && n < 10000000;
+	if (sys != SYS_GB2P) memcpy(md5b, md5, 16);
 	r->system = (System)sys;
 	if (ok && wide) { r->joy.resize(n); ok = !n || fread(r->joy.data(), 2 * n, 1, f) == 1; }
 	else if (ok)
@@ -617,6 +626,7 @@ static bool load_recording(const char *path, Recording *r, uint8_t *md5)
 static std::atomic<bool>  dl_quit { false };
 static std::string        games_root;         // the core's games folder (full path)
 static std::string        core_name;          // set at core load (main thread)
+static std::string        srv_core;           // the core in the server's protocol: NES, SNES, GB2P
 static std::string        index_path;         // netplay/index-<core>.txt (full path)
 
 static Config            cfg;
@@ -630,13 +640,27 @@ static std::atomic<bool> quit { false };
 static bool is_game_ext(const char *ext)
 {
 	if (core_sys == SYS_SNES) return !strcasecmp(ext, ".sfc") || !strcasecmp(ext, ".smc");
+	if (core_sys == SYS_GB2P) return !strcasecmp(ext, ".gb") || !strcasecmp(ext, ".gbc");
 	return !strcasecmp(ext, ".nes");
+}
+
+// Largest game file: own copies (index) and server games
+static unsigned long max_game_size(bool download)
+{
+	switch (core_sys)
+	{
+	case SYS_SNES: return download ? (8u << 20) : (16u << 20);
+	case SYS_GB2P: return 8u << 20;
+	default:       return 4u << 20;
+	}
 }
 
 static std::mutex        info_mtx;          // guards the fields below
 static LocalInfo         rom_info;
 static std::string       rom_path;
 static unsigned char     rom_index = 0;
+static std::string       rom2_path;          // Game Boy 2P: gb2's game (= rom_path for one game)
+static unsigned char     rom2_index = 0;
 static char              rom_opensave = 0;
 static uint32_t          rom_seq = 0;        // bumps on every user ROM load
 static Mode              rom_mode = M_OFF;   // session mode for that ROM (OSD, else netplay.ini)
@@ -645,6 +669,7 @@ static std::string       rom_rec;            // full path of this ROM's recordin
 
 static std::atomic<bool> reload_req { false };
 static std::atomic<bool> reload_done { false };
+static std::atomic<uint32_t> reload_rtc { 0 };  // Game Boy 2P: the cart RTC's time for the reload
 static bool              own_reload = false; // main thread only
 
 static std::mutex        msg_mtx;
@@ -700,7 +725,7 @@ static void *netplay_thread(void *)
 	Session  *s = nullptr;
 	Udp      *udp = nullptr;
 	Recording rec;
-	uint8_t   md5[16] = {};
+	uint8_t   md5[16] = {}, md5b[16] = {};
 	char      rec_path[512] = "";   // this session's recording file
 	Mode      mode = M_OFF;         // this session's mode
 	uint32_t  seen_rom = 0, seen_msg = 0;
@@ -723,7 +748,7 @@ static void *netplay_thread(void *)
 			{
 				s->stop(now, "Netplay: new ROM");
 				if (mode == M_RECORD && !saved && !rec.joy.empty())
-					post_message(save_recording(rec_path, rec, md5) ? "Netplay: recording saved" : "Netplay: cannot save recording");
+					post_message(save_recording(rec_path, rec, md5, md5b) ? "Netplay: recording saved" : "Netplay: cannot save recording");
 				delete s;
 				s = nullptr;
 			}
@@ -737,16 +762,18 @@ static void *netplay_thread(void *)
 			reload_done = false;
 
 			LocalInfo li;
-			std::string room, path;
+			std::string room, path, path2;
 			{
 				std::lock_guard<std::mutex> g(info_mtx);
 				li = rom_info;
 				mode = rom_mode;
 				room = rom_room;
 				path = rom_path;
+				path2 = rom2_path;
 				snprintf(rec_path, sizeof(rec_path), "%s", rom_rec.c_str());
 			}
 			memcpy(md5, li.rom_md5, 16);
+			memcpy(md5b, li.rom2_md5, 16);
 
 			bool ok = mode != M_OFF;      // OSD "Off": no session for this ROM
 			if (mode == M_JOIN && !cfg.peer[0] && !cfg.server[0])
@@ -760,9 +787,20 @@ static void *netplay_thread(void *)
 				r.host = mode == M_HOST;
 				if (r.host) random_id(r.room, sizeof(r.room));
 				else snprintf(r.room, sizeof(r.room), "%s", room.empty() ? "*" : room.c_str());
-				snprintf(r.core, sizeof(r.core), "%s", core_name.c_str());
+				snprintf(r.core, sizeof(r.core), "%s", srv_core.c_str());
 				memcpy(r.md5, li.rom_md5, 16);
+				// two games (Game Boy 2P): md5 = rom_md5 + rom2_md5
+				r.two = core_sys == SYS_GB2P && memcmp(li.rom_md5, li.rom2_md5, 16);
+				memcpy(r.md5b, li.rom2_md5, 16);
 				game_name(path, r.game, sizeof(r.game));
+				if (r.two)
+				{
+					// "<game 1> + <game 2>" (SPEC.md 11.5)
+					char g2[81];
+					game_name(path2, g2, sizeof(g2));
+					std::string both = std::string(r.game) + " + " + g2;
+					snprintf(r.game, sizeof(r.game), "%.80s", both.c_str());
+				}
 				lobby_host(r.host ? r.room : "");
 				udp = new Udp();
 				if (!udp->open_server(cfg, r))
@@ -782,9 +820,13 @@ static void *netplay_thread(void *)
 			}
 			else if (mode == M_REPLAY)
 			{
-				uint8_t rmd5[16];
-				if (!load_recording(rec_path, &rec, rmd5)) { post_message("Netplay: cannot read recording"); ok = false; }
-				else if (memcmp(rmd5, li.rom_md5, 16)) { post_message("Netplay: recording is for another ROM"); ok = false; }
+				uint8_t rmd5[16], rmd5b[16];
+				if (!load_recording(rec_path, &rec, rmd5, rmd5b) || rec.system != core_sys) { post_message("Netplay: cannot read recording"); ok = false; }
+				else if (memcmp(rmd5, li.rom_md5, 16) || (core_sys == SYS_GB2P && memcmp(rmd5b, li.rom2_md5, 16)))
+				{
+					post_message("Netplay: recording is for another ROM");
+					ok = false;
+				}
 			}
 
 			if (ok)
@@ -799,7 +841,11 @@ static void *netplay_thread(void *)
 		if (s)
 		{
 			s->step(now);
-			if (s->reload_requested() && !reload_req && !reload_done) reload_req = true;
+			if (s->reload_requested() && !reload_req && !reload_done)
+			{
+				reload_rtc = s->rtc_time();       // before the request: the main thread reads it then
+				reload_req = true;
+			}
 			if (reload_done.exchange(false)) s->reload_done(now);
 			if (udp)
 				if (const char *n = udp->take_notice()) post_message(n);
@@ -828,7 +874,7 @@ static void *netplay_thread(void *)
 			{
 				saved = true;
 				if (!rec.joy.empty())
-					post_message(save_recording(rec_path, rec, md5) ? "Netplay: recording saved" : "Netplay: cannot save recording");
+					post_message(save_recording(rec_path, rec, md5, md5b) ? "Netplay: recording saved" : "Netplay: cannot save recording");
 			}
 		}
 
@@ -838,7 +884,7 @@ static void *netplay_thread(void *)
 	if (s)
 	{
 		s->stop(now_ms(), "Netplay: stopped");
-		if (mode == M_RECORD && !saved && !rec.joy.empty()) save_recording(rec_path, rec, md5);
+		if (mode == M_RECORD && !saved && !rec.joy.empty()) save_recording(rec_path, rec, md5, md5b);
 		delete s;
 	}
 	delete udp;
@@ -1047,7 +1093,7 @@ static void index_dir(const std::string &dir, int depth, std::map<std::string, I
 		if (S_ISDIR(st.st_mode)) { index_dir(p, depth + 1, cache, now); continue; }
 		size_t dot = n.rfind('.');
 		if (!S_ISREG(st.st_mode) || dot == std::string::npos || !is_game_ext(n.c_str() + dot)) continue;
-		if (st.st_size < 16 || st.st_size > (core_sys == SYS_SNES ? (16 << 20) : (4 << 20))) continue;
+		if (st.st_size < 16 || (unsigned long)st.st_size > max_game_size(false)) continue;
 		auto c = cache.find(p);
 		if (c != cache.end() && c->second.size == (long long)st.st_size && c->second.mtime == (long long)st.st_mtime)
 		{
@@ -1132,8 +1178,8 @@ static void download_games(const std::string &key)
 	int got = 0, offered = 0;
 	std::string list;
 	// the server's games for this core: roms/<core>/ (NES also roms/ itself)
-	std::string core_q = "&core=" + url_enc(core_name.c_str());
-	unsigned long max_size = core_sys == SYS_SNES ? (8u << 20) : (4u << 20);
+	std::string core_q = "&core=" + url_enc(srv_core.c_str());
+	unsigned long max_size = max_game_size(true);
 	if (srv_mounted && http_get("/roms?" + key + core_q, &list, 1 << 20))
 	{
 		size_t total = 0;                                  // keep room in the 48 MB for room copies
@@ -1230,7 +1276,7 @@ static void update_rooms(const std::string &list)
 			if (c == '\t') { if (++k >= 8) break; }
 			else if (f[k].size() < 100) f[k] += c;
 		}
-		if (k != 6 || !is_hex(f[0], 8) || f[1] != "waiting" || strcasecmp(f[2].c_str(), core_name.c_str()) || !is_hex(f[3], 32)) continue;
+		if (k != 6 || !is_hex(f[0], 8) || f[1] != "waiting" || strcasecmp(f[2].c_str(), srv_core.c_str()) || !is_hex(f[3], 32)) continue;
 		if (f[0] == mine) continue;
 		count++;
 
@@ -1263,7 +1309,7 @@ static void update_rooms(const std::string &list)
 		}
 		size_t sdot = src.rfind('.');
 		std::string ext = (sdot != std::string::npos && is_game_ext(src.c_str() + sdot)) ? src.substr(sdot)
-		                : (core_sys == SYS_SNES ? ".sfc" : ".nes");
+		                : (core_sys == SYS_SNES ? ".sfc" : core_sys == SYS_GB2P ? ".gb" : ".nes");
 		want[entry] = Want { RoomFile { f[0], f[3] }, src, game + ext };
 	}
 
@@ -1322,7 +1368,7 @@ static void *lobby_thread(void *)
 		{
 			last = now;
 			std::string list;
-			if (http_get("/rooms?" + key + "&core=" + url_enc(core_name.c_str()), &list, 1 << 18) && !dl_quit)
+			if (http_get("/rooms?" + key + "&core=" + url_enc(srv_core.c_str()), &list, 1 << 18) && !dl_quit)
 				update_rooms(list);
 		}
 		usleep(100000);
@@ -1412,12 +1458,13 @@ static bool room_of(const std::string &full, uint32_t seq, RoomFile *out)
 	return true;
 }
 
-// The loaded core: SYS_NES, SYS_SNES, or -1 for one without netplay
+// The loaded core: SYS_NES, SYS_SNES, SYS_GB2P, or -1 for one without netplay
 static int netplay_system()
 {
 	const char *n = user_io_get_core_name();
 	if (!strcasecmp(n, "NES")) return SYS_NES;
 	if (!strcasecmp(n, "SNES")) return SYS_SNES;
+	if (!strcasecmp(n, "GAMEBOY2P")) return SYS_GB2P;
 	return -1;
 }
 
@@ -1478,16 +1525,105 @@ static bool md5_file(const char *path, uint8_t out[16], uint8_t *hdr, size_t hdr
 
 static void start_thread();
 
+// Game Boy 2P (SPEC.md 11.4), main thread only: the pair of games the core
+// holds, and the boot ROMs loaded since the core was (OSD index 4, 5, 6, or
+// boot*.rom at core load, index 0 with any extension bits).
+static std::string               gb_rom1, gb_rom2;
+static unsigned char             gb_idx1 = 0, gb_idx2 = 0;
+static std::map<unsigned char, std::string> gb_boot;   // index byte -> md5 (16 bytes)
+
+// md5 over {index, md5[16]} of each boot ROM in index order; zeros for none
+static void gb_boot_md5(uint8_t out[16])
+{
+	memset(out, 0, 16);
+	if (gb_boot.empty()) return;
+	MD5Context ctx;
+	MD5Init(&ctx);
+	for (const auto &b : gb_boot)
+	{
+		uint8_t i = b.first;
+		MD5Update(&ctx, &i, 1);
+		MD5Update(&ctx, (const unsigned char *)b.second.data(), 16);
+	}
+	MD5Final(out, &ctx);
+}
+
+// The cart RTC's time as the core gets it at core load: local time, computed
+// as user_io's send_rtc(2) does for this core
+static uint32_t local_unix_time()
+{
+	time_t t = time(nullptr);
+	struct tm g;
+	gmtime_r(&t, &g);
+	return (uint32_t)(t + (t - mktime(&g)));
+}
+
+static void send_timestamp(uint32_t t)
+{
+	spi_uio_cmd_cont(UIO_TIMESTAMP);
+	spi_w((uint16_t)t);
+	spi_w((uint16_t)(t >> 16));
+	DisableIO();
+}
+
+static bool has_ext(const std::string &name, const char *ext)
+{
+	size_t d = name.rfind('.');
+	return d != std::string::npos && !strcasecmp(name.c_str() + d, ext);
+}
+
+static void begin_session(const char *name, unsigned char index, char opensave);
+
 void netplay_note_file(const char *name, unsigned char index, char opensave)
 {
-	if (!core_armed || own_reload || netplay_system() != core_sys) return;
+	if (own_reload) return;
+	// Game Boy 2P boot ROMs: also the ones Main loads from <core>.f4-f6 before
+	// netplay_start() (parse_config), so tracked before core_armed is set.
+	if (netplay_system() == SYS_GB2P)
+	{
+		unsigned char slot = index & 0x3F;
+		if (slot == 0 || (slot >= 4 && slot <= 6))
+		{
+			uint8_t d[16];
+			if (md5_file(name, d, nullptr, 0)) gb_boot[index] = std::string((const char *)d, 16);
+			else gb_boot.erase(index);
+			// a session already set up compared the old ones: start it again
+			if (core_armed && thread_running && !gb_rom1.empty())
+			{
+				char os;
+				{
+					std::lock_guard<std::mutex> g(info_mtx);
+					os = rom_opensave;
+				}
+				begin_session(gb_rom2.c_str(), gb_idx2, os);
+			}
+			return;
+		}
+	}
+	if (!core_armed || netplay_system() != core_sys) return;
 	// Only the game slot (OSD index 1) starts a session. NES: index 0 is
 	// boot0.rom, 2 the FDS BIOS, 3 a custom palette. SNES: 4 is an SPC file.
+	// Game Boy 2P: 3 is a palette.
 	if ((index & 0x3F) != 1) return;
 
-	// OSD "Netplay" (NES [89:88], SNES [59:58]): 0 netplay.ini, 1 Off, 2 Host, 3 Join
+	// Game Boy 2P: with "Rom for second GB" ([6]) Off the game goes into both
+	// Game Boys, with it On only into gb2.
+	if (core_sys == SYS_GB2P)
+	{
+		if (!user_io_status_get("[6]")) { gb_rom1 = name; gb_idx1 = index; }
+		gb_rom2 = name;
+		gb_idx2 = index;
+	}
+	begin_session(name, index, opensave);
+}
+
+// A game load (or, Game Boy 2P, a boot ROM load): a new session with the current game(s)
+static void begin_session(const char *name, unsigned char index, char opensave)
+{
+
+	// OSD "Netplay" (NES [89:88], SNES [59:58], Game Boy 2P [47:46]): 0 netplay.ini, 1 Off, 2 Host, 3 Join
 	static const Mode osd_modes[4] = { M_OFF, M_OFF, M_HOST, M_JOIN };
-	uint32_t osd = user_io_status_get(core_sys == SYS_SNES ? "[59:58]" : "[89:88]");
+	uint32_t osd = user_io_status_get(core_sys == SYS_SNES ? "[59:58]" : core_sys == SYS_GB2P ? "[47:46]" : "[89:88]");
 	Mode mode = osd ? osd_modes[osd & 3] : cfg.mode;
 	std::string room;
 	if (cfg.server[0])
@@ -1508,20 +1644,34 @@ void netplay_note_file(const char *name, unsigned char index, char opensave)
 		}
 		else if (mode == M_JOIN) room = "*";      // the oldest waiting room with this game
 	}
+	if (core_sys == SYS_GB2P && gb_rom1.empty() && mode != M_OFF)
+	{
+		post_message("Netplay: load game 1 with Rom for second GB Off");
+		mode = M_OFF;
+	}
 	if (mode == M_OFF && !thread_running) return;   // nothing to stop, nothing to start
 
 	LocalInfo li {};
 	li.system = core_sys;
 	uint8_t hdr[16] = {};
-	if (!md5_file(name, li.rom_md5, hdr, sizeof(hdr))) return;
+	if (core_sys == SYS_GB2P && !gb_rom1.empty())
+	{
+		if (!md5_file(gb_rom1.c_str(), li.rom_md5, nullptr, 0)) return;
+		if (gb_rom2 == gb_rom1) memcpy(li.rom2_md5, li.rom_md5, 16);
+		else if (!md5_file(gb_rom2.c_str(), li.rom2_md5, nullptr, 0)) return;
+	}
+	else if (!md5_file(name, li.rom_md5, hdr, sizeof(hdr))) return;
+	if (core_sys != SYS_GB2P) memcpy(li.rom2_md5, li.rom_md5, 16);
 	if (cfg.server[0])
 	{
 		std::lock_guard<std::mutex> g(cat_mtx);
-		if (!catalog.empty() && !catalog.count(md5_hex(li.rom_md5)))
+		if (!catalog.empty() && (!catalog.count(md5_hex(li.rom_md5)) || !catalog.count(md5_hex(li.rom2_md5))))
 			post_message("Netplay: not the server's version of this game");
 	}
 	const char *dot = strrchr(name, '.');
-	li.rom_region = core_sys == SYS_SNES ? snes_refused(name) : rom_region_from_header(hdr, sizeof(hdr), dot ? dot + 1 : "");
+	if (core_sys == SYS_SNES) li.rom_region = snes_refused(name);
+	else if (core_sys == SYS_GB2P) li.rom_region = has_ext(gb_rom1, ".bin") || has_ext(gb_rom2, ".bin");   // MegaDuck
+	else li.rom_region = rom_region_from_header(hdr, sizeof(hdr), dot ? dot + 1 : "");
 	core_build(li.core_build);
 
 	// .sav next to the other saves, same base name
@@ -1532,6 +1682,18 @@ void netplay_note_file(const char *name, unsigned char index, char opensave)
 	sav += ".sav";
 	if (!md5_file(sav.c_str(), li.sav_md5, nullptr, 0)) memset(li.sav_md5, 0, 16);
 
+	if (core_sys == SYS_GB2P)
+	{
+		li.gb.system     = (uint8_t)user_io_status_get("[15:14]");
+		li.gb.mapper     = (uint8_t)user_io_status_get("[41:39]");
+		li.gb.extra_spr  = (uint8_t)user_io_status_get("[44]");
+		li.gb.gba_mode   = (uint8_t)user_io_status_get("[37]");
+		li.gb.fast_boot  = (uint8_t)user_io_status_get("[42]");
+		li.gb.audio_mode = (uint8_t)user_io_status_get("[43]");
+		li.gb.dupe_save  = (uint8_t)user_io_status_get("[11]");
+		gb_boot_md5(li.boot_md5);
+		li.rtc_time = local_unix_time();
+	}
 	if (core_sys == SYS_SNES)
 	{
 		li.snes.region      = (uint8_t)user_io_status_get("[15:14]");
@@ -1555,8 +1717,10 @@ void netplay_note_file(const char *name, unsigned char index, char opensave)
 	{
 		std::lock_guard<std::mutex> g(info_mtx);
 		rom_info = li;
-		rom_path = name;
-		rom_index = index;
+		rom_path = core_sys == SYS_GB2P ? gb_rom1 : name;
+		rom_index = core_sys == SYS_GB2P ? gb_idx1 : index;
+		rom2_path = core_sys == SYS_GB2P ? gb_rom2 : name;
+		rom2_index = core_sys == SYS_GB2P ? gb_idx2 : index;
 		rom_opensave = opensave;
 		rom_mode = mode;
 		rom_room = room;
@@ -1587,6 +1751,8 @@ void netplay_start(void)
 	cfg = Config();
 	load_config(&cfg);
 	core_name = user_io_get_core_name();
+	srv_core = core_sys == SYS_GB2P ? "GB2P" : core_name;
+	gb_rom1.clear(); gb_rom2.clear();   // gb_boot already holds the boot ROMs of this core load
 	core_armed = true;
 	if (cfg.server[0]) server_games_start();
 }
@@ -1594,6 +1760,7 @@ void netplay_start(void)
 void netplay_stop(void)
 {
 	core_armed = false;
+	gb_boot.clear();                    // the next core starts without them
 	server_games_stop();
 	if (!thread_running) return;
 	quit = true;
@@ -1607,18 +1774,37 @@ void netplay_poll(void)
 
 	if (reload_req)
 	{
-		std::string path;
-		unsigned char index;
+		std::string path, path2;
+		unsigned char index, index2;
 		char opensave;
 		{
 			std::lock_guard<std::mutex> g(info_mtx);
 			path = rom_path;
 			index = rom_index;
+			path2 = rom2_path;
+			index2 = rom2_index;
 			opensave = rom_opensave;
 		}
 		own_reload = true;                 // keep netplay_note_file from starting a new session
+		if (core_sys == SYS_GB2P)
+		{
+			// SPEC.md 11.2, 11.4: the host's clock for the cart RTC before the
+			// .sav loads; game 1 into both Game Boys, then game 2 into gb2, the
+			// .sav of the last one mounted; "Rom for second GB" as it was.
+			send_timestamp(reload_rtc);
+			uint32_t second = user_io_status_get("[6]");
+			bool two = path2 != path;
+			user_io_status_set("[6]", 0);
+			user_io_file_tx(path.c_str(), index, two ? 0 : opensave);
+			if (two)
+			{
+				user_io_status_set("[6]", 1);
+				user_io_file_tx(path2.c_str(), index2, opensave);
+			}
+			user_io_status_set("[6]", second);
+		}
 		// same opensave as the user's load, so the .sav is mounted and loaded again
-		user_io_file_tx(path.c_str(), index, opensave);
+		else user_io_file_tx(path.c_str(), index, opensave);
 		own_reload = false;
 		reload_done = true;                // before clearing the request, so the
 		reload_req = false;                // thread never sees both false and asks again

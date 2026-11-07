@@ -61,6 +61,17 @@ uint32_t pack_settings(const Settings &s)
 	     | (uint32_t)(s.debug_dots & 1) << 12;
 }
 
+uint32_t pack_settings(const GbSettings &s)
+{
+	return (uint32_t)(s.system & 3)
+	     | (uint32_t)(s.mapper & 7) << 2
+	     | (uint32_t)(s.extra_spr & 1) << 5
+	     | (uint32_t)(s.gba_mode & 1) << 6
+	     | (uint32_t)(s.fast_boot & 1) << 7
+	     | (uint32_t)(s.audio_mode & 1) << 8
+	     | (uint32_t)(s.dupe_save & 1) << 9;
+}
+
 uint32_t pack_settings(const SnesSettings &s)
 {
 	return (uint32_t)(s.region & 3)
@@ -85,7 +96,7 @@ const char *reject_text(uint8_t r)
 	case REJ_SETTINGS:  return "Different core settings";
 	case REJ_RAM_CLEAR: return "Set RAM Clear to $00 or $FF";
 	case REJ_CHEATS:    return "Turn cheats off";
-	case REJ_SYSTEM:    return "Only NTSC/PAL cartridges";
+	case REJ_SYSTEM:    return "This system type is not supported";
 	case REJ_DELAY:     return "Delay must be 2-15";
 	case REJ_BUSY:      return "Host is busy";
 	case REJ_CHIP:      return "Game chip not supported in netplay";
@@ -110,6 +121,13 @@ uint8_t check_local(const SnesSettings &, uint8_t rom_ok, uint8_t delay)
 	// Initial WRAM / ARAM (9966, 00FF, 55, FF): every pattern is a fixed function
 	// of the address, so any of them is fine; both sides must match (settings).
 	if (rom_ok) return REJ_CHIP;
+	return REJ_OK;
+}
+
+uint8_t check_local(const GbSettings &s, uint8_t rom_ok, uint8_t delay)
+{
+	if (delay < 2 || delay > 15) return REJ_DELAY;
+	if (s.system == 3 || rom_ok) return REJ_SYSTEM;     // MegaDuck (SPEC.md 11, out of scope)
 	return REJ_OK;
 }
 
@@ -183,6 +201,12 @@ size_t encode(const Packet &p, uint8_t *buf, size_t cap, bool wide)
 		w.raw(p.hello.core_build, 16);
 		w.raw(p.hello.rom_md5, 16);
 		w.raw(p.hello.sav_md5, 16);
+		if (p.hello.version >= 3)
+		{
+			w.raw(p.hello.rom2_md5, 16);
+			w.raw(p.hello.boot_md5, 16);
+			w.u32(p.hello.rtc_time);
+		}
 		w.u32(p.hello.settings);
 		w.u8(p.hello.delay);
 		if (p.type == P_HELLO_ACK)
@@ -239,6 +263,12 @@ bool decode(const uint8_t *buf, size_t len, Packet *p, bool wide)
 		r.raw(p->hello.core_build, 16);
 		r.raw(p->hello.rom_md5, 16);
 		r.raw(p->hello.sav_md5, 16);
+		if (p->hello.version >= 3)
+		{
+			r.raw(p->hello.rom2_md5, 16);
+			r.raw(p->hello.boot_md5, 16);
+			p->hello.rtc_time = r.u32();
+		}
 		p->hello.settings = r.u32();
 		p->hello.delay = r.u8();
 		if (p->type == P_HELLO_ACK)

@@ -14,6 +14,9 @@ test: test_netplay udp_harness
 	NP_OSD=1 ./run_udp_test.sh
 	NP_SYSTEM=snes ./run_udp_test.sh
 	NP_SYSTEM=snes NP_OSD=1 ./run_udp_test.sh
+	NP_SYSTEM=gb2p ./run_udp_test.sh
+	NP_SYSTEM=gb2p NP_TWO=1 ./run_udp_test.sh
+	NP_SYSTEM=gb2p NP_TWO=1 NP_OSD=1 ./run_udp_test.sh
 	@srv=../../../../server/build/netplay-server-linux-amd64; \
 	if [ -x $$srv ]; then srv=$$(cd $$(dirname $$srv) && pwd)/$$(basename $$srv); \
 	  NP_SERVER_BIN=$$srv ./run_udp_test.sh && \

@@ -18,6 +18,8 @@
 
 #include "../netplay.h"
 #include "../../../file_io.h"
+#include "../../../spi.h"
+#include "../../../user_io.h"
 #include "fake_fpga.h"
 
 using namespace netplay;
@@ -25,13 +27,19 @@ using namespace netplay;
 static FakeFpga   *fpga;
 static std::string workdir;
 static int         reloads = 0;
-// NP_SYSTEM=snes: the SNES core (SPEC.md 10), else NES
-static bool        snes = false;
+// NP_SYSTEM=snes: the SNES core (SPEC.md 10); NP_SYSTEM=gb2p: Game Boy 2P (SPEC.md 11); else NES
+static bool        snes = false, gb2p = false;
+// NP_TWO=1 (gb2p): two games, game.gb into both Game Boys, then game2.gb into gb2
+static bool        two = false;
+static uint32_t    status6 = 0;             // GB2P "Rom for second GB"
+static std::string loads;                   // what the reloads sent, in order
+static uint32_t    timestamp = 0;           // last UIO_TIMESTAMP
+static int         spi_cmd = -1, spi_words = 0;
 
 // --- stubs for the MiSTer functions netplay.cpp uses ------------------------
 
-char *user_io_get_core_name(int) { static char n[] = "NES", sn[] = "SNES"; return snes ? sn : n; }
-char *user_io_get_core_path(const char *, int) { static char p[] = "games/NES", sp[] = "games/SNES"; return snes ? sp : p; }
+char *user_io_get_core_name(int) { static char n[] = "NES", sn[] = "SNES", g[] = "GAMEBOY2P"; return gb2p ? g : snes ? sn : n; }
+char *user_io_get_core_path(const char *, int) { static char p[] = "games/NES", sp[] = "games/SNES", g[] = "games/GAMEBOY2P"; return gb2p ? g : snes ? sp : p; }
 
 // The RAM folder for server games is a plain folder here (no root needed).
 extern "C" int mount(const char *, const char *, const char *, unsigned long, const void *) { return 0; }
@@ -39,26 +47,48 @@ extern "C" int umount2(const char *, int) { return 0; }
 
 char *user_io_get_confstr(int index)
 {
-	static char a[] = "NES", sa[] = "SNES", b[] = "V,v261030";
-	return index == 0 ? (snes ? sa : a) : index == 1 ? b : nullptr;
+	static char a[] = "NES", sa[] = "SNES", ga[] = "GAMEBOY2P", b[] = "V,v261030";
+	return index == 0 ? (gb2p ? ga : snes ? sa : a) : index == 1 ? b : nullptr;
 }
 
-static uint32_t osd_netplay = 0;            // NES [89:88], SNES [59:58]: 0 = netplay.ini, 2 Host, 3 Join
+static uint32_t osd_netplay = 0;            // NES [89:88], SNES [59:58], GB2P [47:46]: 0 = netplay.ini, 2 Host, 3 Join
 
 uint32_t user_io_status_get(const char *opt, int)
 {
-	if (!strcmp(opt, snes ? "[59:58]" : "[89:88]")) return osd_netplay;
+	if (!strcmp(opt, gb2p ? "[47:46]" : snes ? "[59:58]" : "[89:88]")) return osd_netplay;
+	if (gb2p) return !strcmp(opt, "[6]") ? status6 : 0;
 	if (snes && (!strcmp(opt, "[22:21]") || !strcmp(opt, "[45:44]"))) return 1;   // WRAM/ARAM 00FF
 	if (!strcmp(opt, "[66:65]")) return 1;   // RAM Clear $00
 	if (!strcmp(opt, "[20]")) return 1;      // cheats off
 	return 0;
 }
 
+void user_io_status_set(const char *opt, uint32_t value, int)
+{
+	if (gb2p && !strcmp(opt, "[6]")) status6 = value;
+	else { printf("[harness] unexpected status_set %s\n", opt); reloads += 100; }
+}
+
+// SPI: only UIO_TIMESTAMP with two words is expected (GB2P, before the reload)
+uint16_t spi_uio_cmd_cont(uint16_t cmd) { spi_cmd = cmd; spi_words = 0; timestamp = 0; return 0; }
+uint16_t fpga_spi(uint16_t w) { if (spi_cmd == UIO_TIMESTAMP && spi_words < 2) timestamp |= (uint32_t)w << (16 * spi_words); spi_words++; return 0; }
+void DisableIO()
+{
+	if (spi_cmd != UIO_TIMESTAMP || spi_words != 2) { printf("[harness] unexpected SPI command %d (%d words)\n", spi_cmd, spi_words); reloads += 100; }
+	else printf("[harness] timestamp %u\n", timestamp);
+	spi_cmd = -1;
+}
+
 int user_io_file_tx(const char *name, unsigned char index, char opensave, char, char, uint32_t)
 {
 	reloads++;
 	printf("[harness] reload %s index %u opensave %d\n", name, index, opensave);
-	if (!opensave) { printf("[harness] reload without opensave: .sav would not load\n"); reloads += 100; }
+	const char *b = strrchr(name, '/');
+	if (gb2p) loads += std::string(loads.empty() ? "" : ",") + (b ? b + 1 : name) + ":" + std::to_string(status6) + ":" + std::to_string(opensave);
+	if (gb2p && !timestamp) { printf("[harness] reload before the timestamp\n"); reloads += 100; }
+	// GB2P with two games: the first load (game 1, both Game Boys) mounts no .sav
+	bool sav_expected = !(gb2p && two && status6 == 0);
+	if (!opensave && sav_expected) { printf("[harness] reload without opensave: .sav would not load\n"); reloads += 100; }
 	netplay_note_file(name, index, opensave);   // like the real one: must be ignored
 	return 1;
 }
@@ -74,7 +104,7 @@ void Info(const char *message, int, int, int, int) { printf("[osd] %s\n", messag
 
 void *shmem_map(uint32_t phys, uint32_t)
 {
-	if (phys != mailbox_phys(snes ? SYS_SNES : SYS_NES)) { printf("[harness] wrong mailbox address %08x\n", phys); return nullptr; }
+	if (phys != mailbox_phys(gb2p ? SYS_GB2P : snes ? SYS_SNES : SYS_NES)) { printf("[harness] wrong mailbox address %08x\n", phys); return nullptr; }
 	return fpga->own;
 }
 
@@ -96,19 +126,22 @@ static uint64_t now_ms()
 	return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-static void make_rom(const char *path)            // same bytes on both sides
+static void make_rom(const char *path, int salt = 0)   // same bytes on both sides
 {
 	FILE *f = fopen(path, "wb");
 	uint8_t hdr[16] = {'N', 'E', 'S', 0x1A, 2, 1};
-	if (!snes) fwrite(hdr, 16, 1, f);
-	for (int i = 0; i < 40960; i++) fputc((i * 7) & 0xFF, f);
+	if (!snes && !gb2p) fwrite(hdr, 16, 1, f);
+	for (int i = 0; i < 40960; i++) fputc((i * 7 + salt) & 0xFF, f);
 	fclose(f);
 }
 
 int main(int argc, char **argv)
 {
 	snes = getenv("NP_SYSTEM") && !strcasecmp(getenv("NP_SYSTEM"), "snes");
-	const char *sysdir = snes ? "SNES" : "NES", *ext = snes ? ".sfc" : ".nes";
+	gb2p = getenv("NP_SYSTEM") && !strcasecmp(getenv("NP_SYSTEM"), "gb2p");
+	two = gb2p && getenv("NP_TWO") != nullptr;
+	const char *sysdir = gb2p ? "GAMEBOY2P" : snes ? "SNES" : "NES", *ext = gb2p ? ".gb" : snes ? ".sfc" : ".nes";
+	if (argc == 4 && !strcmp(argv[1], "makerom")) { make_rom(argv[2], atoi(argv[3])); return 0; }
 	if (argc == 3 && !strcmp(argv[1], "makerom")) { make_rom(argv[2]); return 0; }
 	if (argc != 4) { fprintf(stderr, "usage: udp_harness <host|join> <workdir> <frames>\n"); return 2; }
 	bool host = !strcmp(argv[1], "host");
@@ -158,8 +191,17 @@ int main(int argc, char **argv)
 		}
 	}
 	else make_rom(getFullPath(game.c_str()));
+	std::string game2 = std::string("game2") + ext;
+	if (two && !server) make_rom(getFullPath(game2.c_str()), 1);
 
-	fpga = new FakeFpga(host ? 0 : 1, snes ? SYS_SNES : SYS_NES);
+	fpga = new FakeFpga(host ? 0 : 1, gb2p ? SYS_GB2P : snes ? SYS_SNES : SYS_NES);
+	if (gb2p)
+	{
+		// a boot ROM Main remembers (GAMEBOY2P.f4) loads before netplay_start()
+		// NP_BOOTSALT=n: another boot ROM here (the handshake must refuse it)
+		make_rom(getFullPath("cgb_boot.bin"), getenv("NP_BOOTSALT") ? atoi(getenv("NP_BOOTSALT")) : 4);
+		netplay_note_file("cgb_boot.bin", 4, 0);
+	}
 	netplay_start();
 	if (server)                                // wait for the download
 	{
@@ -200,8 +242,22 @@ int main(int argc, char **argv)
 		printf("[harness] room file: %s\n", pick.c_str());
 		game = std::string("games/") + sysdir + "/_Netplay/Rooms/" + pick;
 	}
+	if (gb2p)
+	{
+		// boot ROMs: core load (boot1.rom, index 0x40) and the OSD's DMG boot (5)
+		make_rom(getFullPath("boot1.rom"), 5);
+		make_rom(getFullPath("dmg_boot.bin"), 6);
+		netplay_note_file("boot1.rom", 0x40, 0);
+		netplay_note_file("dmg_boot.bin", 5, 0);
+	}
 	netplay_note_file("palette.pal", 3, 0);    // a custom palette must not start a session
+	if (gb2p) status6 = 0;
 	netplay_note_file(game.c_str(), 1, 1);
+	if (two)
+	{
+		status6 = 1;                           // game 2 into gb2
+		netplay_note_file(game2.c_str(), 0x41, 1);
+	}
 
 	uint64_t t0 = now_ms();
 	while (fpga->frame < want && now_ms() - t0 < 60000)
@@ -224,6 +280,18 @@ int main(int argc, char **argv)
 		digest = (digest ^ p.first) * 1099511628211ULL;
 		digest = (digest ^ p.second) * 1099511628211ULL;
 	}
-	printf("RESULT frames=%u stalls=%u reloads=%d digest=%016llx\n", reached, fpga->stalls, reloads, (unsigned long long)digest);
-	return (reached >= want && reloads == 1) ? 0 : 1;
+	int want_reloads = two ? 2 : 1;
+	bool gb_ok = true;
+	if (gb2p)
+	{
+		// the reloads: game 1 with [6]=0, game 2 with [6]=1 and the .sav, [6] restored
+		std::string expect = two ? "game.gb:0:0,game2.gb:1:1" : "game.gb:0:1";
+		if (loads != expect) { printf("[harness] reloads %s, expected %s\n", loads.c_str(), expect.c_str()); gb_ok = false; }
+		if (status6 != (two ? 1u : 0u)) { printf("[harness] [6] not restored\n"); gb_ok = false; }
+		if (fpga->join != !host) { printf("[harness] CTRL[2] %d on the %s\n", fpga->join, host ? "host" : "join"); gb_ok = false; }
+		// the timestamp joins the digest: both sides must send the host's
+		digest = (digest ^ timestamp) * 1099511628211ULL;
+	}
+	printf("RESULT frames=%u stalls=%u reloads=%d timestamp=%u digest=%016llx\n", reached, fpga->stalls, reloads, timestamp, (unsigned long long)digest);
+	return (reached >= want && reloads == want_reloads && gb_ok) ? 0 : 1;
 }
