@@ -63,7 +63,10 @@ char *user_io_get_confstr(int index)
 {
 	static char a[] = "NES", sa[] = "SNES", ga[] = "GAMEBOY2P", b[] = "V,v261030";
 	static char aa[] = "JTBUBL", an[] = "O[127:126],Netplay,netplay.ini,Off,Host,Join";
-	if (arcade) return index == 0 ? aa : index == 1 ? an : index == 2 ? b : nullptr;
+	// as jtframe sends it: "JTBUBL;;DIP;...;O[127:126],Netplay,...;R0,Reset;V,v..."
+	// (an empty item after the name, which user_io_get_confstr() returns as NULL)
+	static char ad[] = "DIP", ar[] = "R0,Reset";
+	if (arcade) return index == 0 ? aa : index == 1 ? nullptr : index == 2 ? ad : index == 3 ? an : index == 4 ? ar : index == 5 ? b : nullptr;
 	return index == 0 ? (gb2p ? ga : snes ? sa : a) : index == 1 ? b : nullptr;
 }
 

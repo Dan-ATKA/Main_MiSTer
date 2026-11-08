@@ -1513,15 +1513,26 @@ static bool room_of(const std::string &full, uint32_t seq, RoomFile *out)
 
 // Arcade (SPEC.md 12): a core loaded from an MRA whose configuration string
 // has the OSD option "O[127:126],Netplay,..." (the jtframe cores built with netplay)
+// The core's configuration string item by item. user_io_get_confstr() gives
+// NULL for an empty item as well as past the end, and jtframe strings have an
+// empty item right after the core name ("JTBUBL;;DIP;..."), so an empty item
+// does not end the scan; 16 in a row do.
+template <typename F> static bool confstr_any(F f)
+{
+	for (int i = 0, empty = 0; i < 1024 && empty < 16; i++)
+	{
+		char *p = user_io_get_confstr(i);
+		if (!p) { empty++; continue; }
+		empty = 0;
+		if (f(p)) return true;
+	}
+	return false;
+}
+
 static bool arcade_has_netplay()
 {
 	if (!is_arcade()) return false;
-	for (int i = 0; ; i++)
-	{
-		char *p = user_io_get_confstr(i);
-		if (!p) return false;
-		if (strstr(p, "[127:126]") && strstr(p, ",Netplay,")) return true;
-	}
+	return confstr_any([](const char *p) { return strstr(p, "[127:126]") && strstr(p, ",Netplay,"); });
 }
 
 // The loaded core: SYS_NES, SYS_SNES, SYS_GB2P, SYS_ARCADE, or -1 for one without netplay
@@ -1609,12 +1620,11 @@ static uint8_t snes_refused(const char *name)
 static void core_build(uint8_t out[16])
 {
 	memset(out, 0, 16);
-	for (int i = 0; ; i++)
-	{
-		char *p = user_io_get_confstr(i);
-		if (!p) break;
-		if (p[0] == 'V' && p[1] == ',') { strncpy((char *)out, p + 2, 16); break; }
-	}
+	confstr_any([out](const char *p) {
+		if (p[0] != 'V' || p[1] != ',') return false;
+		strncpy((char *)out, p + 2, 16);
+		return true;
+	});
 }
 
 static bool md5_file(const char *path, uint8_t out[16], uint8_t *hdr, size_t hdr_len)
