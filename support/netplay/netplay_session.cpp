@@ -99,6 +99,7 @@ void Session::send_hello(uint8_t type, uint8_t accept, uint8_t reason, uint8_t v
 	memcpy(p.hello.rom2_md5, info_.rom2_md5, 16);
 	memcpy(p.hello.boot_md5, info_.boot_md5, 16);
 	p.hello.rtc_time = info_.rtc_time;
+	p.hello.dip = info_.dip;
 	p.hello.settings = packed_settings();
 	p.hello.delay = delay_;
 	p.hello.accept = accept;
@@ -112,13 +113,14 @@ uint32_t Session::packed_settings() const
 	{
 	case SYS_SNES: return pack_settings(info_.snes);
 	case SYS_GB2P: return pack_settings(info_.gb);
+	case SYS_ARCADE: return 0;   // the DIP switches are the host's (SPEC.md 12.4)
 	default:       return pack_settings(info_.settings);
 	}
 }
 
 uint8_t Session::compare_peer(const Hello &h) const
 {
-	if (h.version < PROTO_VERSION || h.version > PROTO_VERSION_GB2P) return REJ_PROTOCOL;
+	if (h.version < PROTO_VERSION || h.version > PROTO_VERSION_MAX) return REJ_PROTOCOL;
 	uint8_t peer_sys = h.version >= 2 ? h.system : (uint8_t)SYS_NES;
 	if (peer_sys != sys()) return REJ_OTHER_SYSTEM;
 	if (h.version != proto_version(sys())) return REJ_PROTOCOL;
@@ -159,11 +161,12 @@ void Session::step(uint64_t now)
 		{
 			uint8_t r = sys() == SYS_SNES ? check_local(info_.snes, info_.rom_region, delay_)
 			          : sys() == SYS_GB2P ? check_local(info_.gb, info_.rom_region, delay_)
+			          : sys() == SYS_ARCADE ? check_local_arcade(info_.rom_region, delay_)
 			                              : check_local(info_.settings, info_.rom_region, delay_);
 			if (r != REJ_OK)
 			{
 				// nothing armed yet: no BYE, no CTRL write
-				say("Netplay: %s", reject_text(r));
+				say("Netplay: %s", reject_text(sys(), r));
 				failed_ = true;
 				phase_ = PH_DONE;
 				break;
@@ -197,7 +200,7 @@ void Session::step(uint64_t now)
 			reload_req_ = true;
 			phase_ = PH_RELOAD;
 			t_phase_ = now;
-			say("Netplay: loading ROM");
+			say(sys() == SYS_ARCADE ? "Netplay: resetting the game" : "Netplay: loading ROM");
 		}
 		else if (now - t_phase_ > t_.arm_ms)
 		{
@@ -259,8 +262,8 @@ void Session::handle_packet(uint64_t now, const Packet &p)
 				// in the peer's own format, so a version 1 peer (NES, Mesen) or
 				// an older build can read why instead of timing out
 				uint8_t v = p.hello.version;
-				send_hello(P_HELLO_ACK, 0, r, v >= PROTO_VERSION && v <= PROTO_VERSION_GB2P ? v : 0);
-				say("Netplay: player 2 rejected: %s", reject_text(r));
+				send_hello(P_HELLO_ACK, 0, r, v >= PROTO_VERSION && v <= PROTO_VERSION_MAX ? v : 0);
+				say("Netplay: player 2 rejected: %s", reject_text(sys(), r));
 				return;
 			}
 			net_->lock_peer();
@@ -273,16 +276,17 @@ void Session::handle_packet(uint64_t now, const Packet &p)
 		{
 			if (!p.hello.accept)
 			{
-				fail(now, 0, "Netplay: host refused: %s", reject_text(p.hello.reason));
+				fail(now, 0, "Netplay: host refused: %s", reject_text(sys(), p.hello.reason));
 				return;
 			}
 			uint8_t r = compare_peer(p.hello);
-			if (r != REJ_OK) { fail(now, 0, "Netplay: %s", reject_text(r)); return; }
+			if (r != REJ_OK) { fail(now, 0, "Netplay: %s", reject_text(sys(), r)); return; }
 			if (p.hello.delay < 2 || p.hello.delay > 15 || p.session == 0) { fail(now, 0, "Netplay: bad reply from host"); return; }
 			net_->lock_peer();
 			sess_ = p.session;
 			delay_ = p.hello.delay;          // the host's delay wins
 			rtc_time_ = p.hello.rtc_time;    // and its clock (Game Boy 2P cart RTC)
+			dip_ = p.hello.dip;              // and its DIP switches (arcade)
 			t_rx_ = now;
 			arm(now);
 		}
@@ -336,10 +340,11 @@ void Session::handle_packet(uint64_t now, const Packet &p)
 
 void Session::arm(uint64_t now)
 {
-	if (mode_ != M_JOIN) rtc_time_ = info_.rtc_time;
+	if (mode_ != M_JOIN) { rtc_time_ = info_.rtc_time; dip_ = info_.dip; }
 	// a replay starts the cart RTC where the recording did
 	if (mode_ == M_REPLAY && rec_ && sys() == SYS_GB2P) rtc_time_ = rec_->rtc_time;
-	if (mode_ == M_RECORD && rec_) rec_->rtc_time = rtc_time_;
+	if (mode_ == M_REPLAY && rec_ && sys() == SYS_ARCADE) dip_ = rec_->dip;
+	if (mode_ == M_RECORD && rec_) { rec_->rtc_time = rtc_time_; rec_->dip = dip_; }
 	for (uint32_t i = 0; i < MB_RING; i++)
 	{
 		// INVALID_WORD, not 0: a zero CRC word decodes as a valid CRC[0] = 0.

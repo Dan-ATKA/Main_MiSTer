@@ -1,4 +1,4 @@
-// netplay_proto.h — NES, SNES and Game Boy 2P netplay: wire format and mailbox layout (SPEC.md 4, 7, 10, 11)
+// netplay_proto.h — NES, SNES, Game Boy 2P and arcade netplay: wire format and mailbox layout (SPEC.md 4, 7, 10, 11, 12)
 //
 // Pure data handling with no I/O, so it builds and is unit tested on x86.
 
@@ -14,14 +14,15 @@ namespace netplay {
 // The systems. NES keeps protocol version 1 byte for byte (Mesen speaks it);
 // SNES is version 2: a system byte in HELLO and 16-bit input samples. Game Boy
 // 2P is version 3: version 2 plus a second ROM, the boot ROMs and the RTC time
-// in HELLO (SPEC.md 11.5).
+// in HELLO (SPEC.md 11.5). Arcade (jtframe cores) is version 4: version 3
+// plus the DIP switches (SPEC.md 12.4).
 
-enum System : uint8_t { SYS_NES = 0, SYS_SNES = 1, SYS_GB2P = 2 };
+enum System : uint8_t { SYS_NES = 0, SYS_SNES = 1, SYS_GB2P = 2, SYS_ARCADE = 3 };
 
 // ---------------------------------------------------------------------------
 // DDR3 mailbox, shared with rtl/netplay.sv of each core
 
-constexpr uint32_t MB_PHYS       = 0x3C000000;   // NES and Game Boy 2P (SPEC.md 11.3)
+constexpr uint32_t MB_PHYS       = 0x3C000000;   // NES, Game Boy 2P (SPEC.md 11.3) and arcade (12.3)
 constexpr uint32_t MB_PHYS_SNES  = 0x3FC00000;   // SNES (SPEC.md 10.3)
 constexpr uint32_t MB_SIZE       = 0x4000;
 
@@ -36,9 +37,13 @@ constexpr uint32_t MB_RING       = 256;
 constexpr uint64_t MAGIC_VALUE   = 0x313030504E53454EULL;   // "NESNP001"
 constexpr uint64_t MAGIC_SNES    = 0x3130504E53454E53ULL;   // "SNESNP01"
 constexpr uint64_t MAGIC_GB2P    = 0x3130504E50324247ULL;   // "GB2PNP01"
+constexpr uint64_t MAGIC_ARCADE  = 0x3130504E44435241ULL;   // "ARCDNP01"
 
 inline uint32_t mailbox_phys(System s) { return s == SYS_SNES ? MB_PHYS_SNES : MB_PHYS; }
-inline uint64_t mailbox_magic(System s) { return s == SYS_SNES ? MAGIC_SNES : s == SYS_GB2P ? MAGIC_GB2P : MAGIC_VALUE; }
+inline uint64_t mailbox_magic(System s)
+{
+	return s == SYS_SNES ? MAGIC_SNES : s == SYS_GB2P ? MAGIC_GB2P : s == SYS_ARCADE ? MAGIC_ARCADE : MAGIC_VALUE;
+}
 
 enum FpgaState : uint8_t { FS_IDLE = 0, FS_ARMED = 1, FS_PRIME = 2, FS_RUN = 3, FS_ERROR = 4 };
 enum FpgaError : uint8_t { FE_UNDERRUN = 1, FE_CTRL_DROP = 2, FE_RELOAD = 4 };
@@ -66,13 +71,14 @@ inline uint64_t ctrl_word(bool enable, bool run, uint8_t session, bool join = fa
 
 // INPUT[f]: both 32-bit halves carry the frame tag and session, so a torn
 // 64-bit store is never mistaken for a valid entry.
-//   NES, GB2P: {f[15:0], sess[7:0], joy[7:0]}     SNES: {f[11:0], sess[7:0], joy[11:0]}
+//   NES, GB2P: {f[15:0], sess[7:0], joy[7:0]}     SNES, arcade: {f[11:0], sess[7:0], joy[11:0]}
+inline bool joy12(System s) { return s == SYS_SNES || s == SYS_ARCADE; }
 inline uint32_t entry_tag(System s, uint32_t frame, uint8_t session)
 {
-	return s == SYS_SNES ? (frame & 0xFFF) << 20 | (uint32_t)session << 12
+	return joy12(s) ? (frame & 0xFFF) << 20 | (uint32_t)session << 12
 	                     : (frame & 0xFFFF) << 16 | (uint32_t)session << 8;
 }
-inline uint32_t joy_mask(System s) { return s == SYS_SNES ? 0xFFF : 0xFF; }
+inline uint32_t joy_mask(System s) { return joy12(s) ? 0xFFF : 0xFF; }
 
 inline uint64_t input_word(System s, uint32_t frame, uint8_t session, uint16_t p1, uint16_t p2)
 {
@@ -157,9 +163,12 @@ enum Reject : uint8_t
 	REJ_BUSY,          // host already has a peer
 	REJ_CHIP,          // SNES: MSU-1, BS-X, a real-time clock or the SPC player
 	REJ_OTHER_SYSTEM,  // the peer runs another console
+	REJ_NVRAM,         // arcade: a game with NVRAM (SPEC.md 12.4)
 };
 
 const char *reject_text(uint8_t r);
+// The same, in the words of the system (arcade: a ROM set, not a file)
+const char *reject_text(System s, uint8_t r);
 
 // Checks one side can take part at all (independent of the peer).
 uint8_t check_local(const Settings &s, uint8_t rom_region, uint8_t delay);
@@ -167,6 +176,8 @@ uint8_t check_local(const Settings &s, uint8_t rom_region, uint8_t delay);
 uint8_t check_local(const SnesSettings &s, uint8_t rom_ok, uint8_t delay);
 // Game Boy 2P: rom_ok 0 = supported, 1 = MegaDuck (REJ_SYSTEM)
 uint8_t check_local(const GbSettings &s, uint8_t rom_ok, uint8_t delay);
+// Arcade: rom_ok 0 = supported, 1 = the game has NVRAM (REJ_NVRAM)
+uint8_t check_local_arcade(uint8_t rom_ok, uint8_t delay);
 
 // rom_region from the iNES header: 0 NTSC, 1 PAL, 2 Dendy/multi, 3 Vs. or not iNES.
 uint8_t rom_region_from_header(const uint8_t *hdr, size_t len, const char *ext);
@@ -182,8 +193,13 @@ constexpr uint32_t PKT_MAGIC     = 0x31504E4E;   // "NNP1"
 constexpr uint8_t  PROTO_VERSION = 1;            // NES
 constexpr uint8_t  PROTO_VERSION_SNES = 2;       // SNES: HELLO carries the system, inputs are u16
 constexpr uint8_t  PROTO_VERSION_GB2P = 3;       // Game Boy 2P: version 2 + rom2_md5, boot_md5, rtc_time
-inline uint8_t proto_version(System s) { return s == SYS_SNES ? PROTO_VERSION_SNES : s == SYS_GB2P ? PROTO_VERSION_GB2P : PROTO_VERSION; }
-// 16-bit input samples on the wire (all but NES)
+constexpr uint8_t  PROTO_VERSION_ARCADE = 4;     // arcade: version 3 + dip
+constexpr uint8_t  PROTO_VERSION_MAX = PROTO_VERSION_ARCADE;
+inline uint8_t proto_version(System s)
+{
+	return s == SYS_SNES ? PROTO_VERSION_SNES : s == SYS_GB2P ? PROTO_VERSION_GB2P : s == SYS_ARCADE ? PROTO_VERSION_ARCADE : PROTO_VERSION;
+}
+// 16-bit input samples on the wire (all but NES; arcade uses 12 bits)
 inline bool wide_input(System s) { return s != SYS_NES; }
 constexpr int      MAX_HISTORY   = 16;            // inputs per INPUT packet
 constexpr int      MAX_PACKET    = 128;
@@ -200,6 +216,7 @@ struct Hello
 	uint8_t  rom2_md5[16]; // version >= 3 only: gb2's ROM (the same as rom_md5 for one game)
 	uint8_t  boot_md5[16]; // version >= 3 only: the loaded boot ROMs, zeros for none
 	uint32_t rtc_time;     // version >= 3 only: the cart RTC's start time (the host's counts)
+	uint64_t dip;          // version >= 4 only: the DIP switches (the host's count)
 	uint32_t settings;
 	uint8_t  delay;
 	uint8_t  accept;       // ACK only
@@ -210,7 +227,7 @@ struct InputRun
 {
 	uint32_t first_frame;
 	uint8_t  count;
-	uint16_t joy[MAX_HISTORY];   // u8 on the wire for NES, u16 for SNES and Game Boy 2P
+	uint16_t joy[MAX_HISTORY];   // u8 on the wire for NES, u16 for the others
 };
 
 struct CrcReport

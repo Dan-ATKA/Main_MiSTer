@@ -1,4 +1,4 @@
-// netplay_session.h — NES, SNES and Game Boy 2P netplay session engine (SPEC.md 3, 4, 7, 10, 11)
+// netplay_session.h — NES, SNES, Game Boy 2P and arcade netplay session engine (SPEC.md 3, 4, 7, 10, 11, 12)
 //
 // Single-threaded and free of OS calls: the mailbox is a plain pointer and
 // the network sits behind Transport, so the whole engine runs in the x86
@@ -53,11 +53,12 @@ struct LocalInfo
 	uint8_t  rom2_md5[16];      // Game Boy 2P: gb2's ROM (= rom_md5 for one game)
 	uint8_t  boot_md5[16];      // Game Boy 2P: the loaded boot ROMs, zeros for none
 	uint32_t rtc_time;          // Game Boy 2P: this side's time for the cart RTC
+	uint64_t dip;               // arcade: this side's DIP switches
 	Settings settings;          // NES
 	SnesSettings snes;          // SNES
 	GbSettings gb;              // Game Boy 2P
 	uint8_t  rom_region;        // NES: see rom_region_from_header(); SNES: 0 supported, 1 refused chip;
-	                            // Game Boy 2P: 0 supported, 1 MegaDuck
+	                            // Game Boy 2P: 0 supported, 1 MegaDuck; arcade: 0 supported, 1 NVRAM
 };
 
 // Record/replay data: one controller sample and one CRC per frame.
@@ -66,6 +67,7 @@ struct Recording
 	uint8_t               delay = 0;   // input delay the recording was made with
 	System                system = SYS_NES;
 	uint32_t              rtc_time = 0;   // Game Boy 2P: the cart RTC's start time
+	uint64_t              dip = 0;        // arcade: the DIP switches
 	std::vector<uint16_t> joy;
 	std::vector<uint32_t> crc;
 };
@@ -109,6 +111,9 @@ public:
 	// Game Boy 2P: the cart RTC's start time both sides use (the host's), valid
 	// once the session has armed; the main thread sends it before the reload.
 	uint32_t rtc_time()    const { return rtc_time_; }
+	// Arcade: the DIP switches both sides use (the host's), valid once armed;
+	// the main thread sends them in place of the ROM reload (SPEC.md 12.4).
+	uint64_t dip()         const { return dip_; }
 
 private:
 	static constexpr uint32_t WIN = 1024;   // frames of history kept per stream
@@ -145,6 +150,7 @@ private:
 	uint8_t    sess_ = 0;
 	uint8_t    seed_;
 	uint32_t   rtc_time_ = 0;
+	uint64_t   dip_ = 0;
 	bool       failed_ = false;
 	bool       reload_req_ = false;
 	bool       peer_started_ = false;

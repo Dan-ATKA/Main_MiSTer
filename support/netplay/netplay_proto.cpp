@@ -103,8 +103,16 @@ const char *reject_text(uint8_t r)
 	case REJ_BUSY:      return "Host is busy";
 	case REJ_CHIP:      return "Game chip not supported in netplay";
 	case REJ_OTHER_SYSTEM: return "The other player runs another console";
+	case REJ_NVRAM:     return "Games with NVRAM are not supported yet";
 	default:          return "Rejected";
 	}
+}
+
+const char *reject_text(System s, uint8_t r)
+{
+	if (s == SYS_ARCADE && r == REJ_ROM)  return "Different ROM set (MRA or zip)";
+	if (s == SYS_ARCADE && r == REJ_CORE) return "Different core version (update both)";
+	return reject_text(r);
 }
 
 uint8_t check_local(const Settings &s, uint8_t rom_region, uint8_t delay)
@@ -130,6 +138,13 @@ uint8_t check_local(const GbSettings &s, uint8_t rom_ok, uint8_t delay)
 {
 	if (delay < 2 || delay > 15) return REJ_DELAY;
 	if (s.system == 3 || rom_ok) return REJ_SYSTEM;     // MegaDuck (SPEC.md 11, out of scope)
+	return REJ_OK;
+}
+
+uint8_t check_local_arcade(uint8_t rom_ok, uint8_t delay)
+{
+	if (delay < 2 || delay > 15) return REJ_DELAY;
+	if (rom_ok) return REJ_NVRAM;
 	return REJ_OK;
 }
 
@@ -173,6 +188,7 @@ struct Writer
 	void u8(uint8_t v)   { if (n + 1 > cap) { ok = false; return; } p[n++] = v; }
 	void u16(uint16_t v) { u8((uint8_t)v); u8((uint8_t)(v >> 8)); }
 	void u32(uint32_t v) { u16((uint16_t)v); u16((uint16_t)(v >> 16)); }
+	void u64(uint64_t v) { u32((uint32_t)v); u32((uint32_t)(v >> 32)); }
 	void raw(const uint8_t *s, size_t l) { for (size_t i = 0; i < l; i++) u8(s[i]); }
 };
 
@@ -182,6 +198,7 @@ struct Reader
 	uint8_t u8()   { if (n + 1 > len) { ok = false; return 0; } return p[n++]; }
 	uint16_t u16() { uint16_t a = u8(); return (uint16_t)(a | u8() << 8); }
 	uint32_t u32() { uint32_t a = u16(); return a | (uint32_t)u16() << 16; }
+	uint64_t u64() { uint64_t a = u32(); return a | (uint64_t)u32() << 32; }
 	void raw(uint8_t *d, size_t l) { for (size_t i = 0; i < l; i++) d[i] = u8(); }
 };
 
@@ -208,6 +225,7 @@ size_t encode(const Packet &p, uint8_t *buf, size_t cap, bool wide)
 			w.raw(p.hello.rom2_md5, 16);
 			w.raw(p.hello.boot_md5, 16);
 			w.u32(p.hello.rtc_time);
+			if (p.hello.version >= 4) w.u64(p.hello.dip);
 		}
 		w.u32(p.hello.settings);
 		w.u8(p.hello.delay);
@@ -270,6 +288,7 @@ bool decode(const uint8_t *buf, size_t len, Packet *p, bool wide)
 			r.raw(p->hello.rom2_md5, 16);
 			r.raw(p->hello.boot_md5, 16);
 			p->hello.rtc_time = r.u32();
+			if (p->hello.version >= 4) p->hello.dip = r.u64();
 		}
 		p->hello.settings = r.u32();
 		p->hello.delay = r.u8();

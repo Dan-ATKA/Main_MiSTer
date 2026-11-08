@@ -76,7 +76,9 @@ static LocalInfo make_info(System sys = SYS_NES)
 	li.system = sys;
 	li.snes.wram = 1;
 	li.snes.aram = 3;
-	memcpy(li.core_build, sys == SYS_SNES ? "SNES_20261103___" : sys == SYS_GB2P ? "GAMEBOY2P_261107" : "NES_20261030____", 16);
+	memcpy(li.core_build, sys == SYS_SNES ? "SNES_20261103___" : sys == SYS_GB2P ? "GAMEBOY2P_261107"
+	                     : sys == SYS_ARCADE ? "v4f2a91c_jtbubl_" : "NES_20261030____", 16);
+	if (sys == SYS_ARCADE) memcpy(li.rom2_md5, li.rom_md5, 16), li.dip = 0xFFFF;
 	memset(li.rom_md5, 0xAB, 16);
 	memset(li.rom2_md5, 0xCD, 16);
 	li.rtc_time = 1800000000u;
@@ -772,6 +774,126 @@ static void test_gb2p_record_replay()
 	CHECKM(p.rtc_time() == 1800000000u, "replay rtc %u", p.rtc_time());
 }
 
+static void test_arcade_words()
+{
+	printf("arcade: mailbox words\n");
+	// 12-bit samples with a 12-bit frame tag, as SNES
+	CHECK(input_word(SYS_ARCADE, 0x12345, 0x5A, 0xABC, 0x123) == input_word(SYS_SNES, 0x12345, 0x5A, 0xABC, 0x123));
+	uint16_t j = 0;
+	uint32_t half = entry_tag(SYS_ARCADE, 7, 0x5A) | 0xFED;
+	CHECK(decode_local(SYS_ARCADE, (uint64_t)half << 32 | half, 7, 0x5A, &j) && j == 0xFED);
+	CHECK(mailbox_phys(SYS_ARCADE) == 0x3C000000);
+	CHECK(mailbox_magic(SYS_ARCADE) == 0x3130504E44435241ULL);   // "ARCDNP01" as the core's netplay module
+	CHECK(proto_version(SYS_ARCADE) == 4 && wide_input(SYS_ARCADE));
+}
+
+static void test_arcade_packets()
+{
+	printf("arcade: packets\n");
+	uint8_t buf[MAX_PACKET];
+	Packet h {}, q;
+	h.type = P_HELLO_ACK; h.session = 3; h.hello.version = PROTO_VERSION_ARCADE; h.hello.system = SYS_ARCADE;
+	memset(h.hello.rom_md5, 1, 16); memset(h.hello.rom2_md5, 1, 16);
+	h.hello.rtc_time = 5; h.hello.dip = 0x0123456789ABCDEFULL; h.hello.delay = 4; h.hello.accept = 1;
+	size_t n = encode(h, buf, sizeof(buf));
+	CHECK(n == 4 + 2 + 1 + 1 + 48 + 32 + 4 + 8 + 4 + 1 + 2 && buf[7] == SYS_ARCADE);
+	CHECK(buf[92] == 0xEF && buf[99] == 0x01);    // dip right after rtc_time
+	CHECK(decode(buf, n, &q) && q.hello.version == 4 && q.hello.system == SYS_ARCADE
+	      && q.hello.dip == 0x0123456789ABCDEFULL && q.hello.delay == 4 && q.hello.accept == 1);
+	CHECK(!decode(buf, n - 1, &q));
+	CHECK(check_local_arcade(0, 3) == REJ_OK && check_local_arcade(1, 3) == REJ_NVRAM && check_local_arcade(0, 1) == REJ_DELAY);
+}
+
+static void test_arcade_session()
+{
+	printf("arcade: session, host's DIP switches\n");
+	Pair P(3, Timing(), SYS_ARCADE, SYS_ARCADE);
+	LocalInfo jb = make_info(SYS_ARCADE);
+	jb.dip = 0x00F7;                              // the join set other lives: the host's win
+	P.b.set_local(jb);
+	P.fa.pad = [](uint64_t t) { return (uint16_t)((t / 17) & 0xFFF); };
+	P.fb.pad = [](uint64_t t) { return (uint16_t)((t / 23) * 5 & 0xFFF); };
+	rng_state = 4242;
+	P.net.loss_pct = 5; P.net.delay_ms = 30; P.net.jitter_ms = 10;
+	bool ok = P.run_until([&] { return P.fa.frame >= 1500 && P.fb.frame >= 1500; }, 120000);
+	CHECKM(ok, "did not reach 1500 frames: A %s / B %s", P.a.message(), P.b.message());
+	check_same_inputs(P, 3);
+	CHECKM(P.a.dip() == 0xFFFF && P.b.dip() == 0xFFFF, "dip host %llx join %llx",
+	       (unsigned long long)P.a.dip(), (unsigned long long)P.b.dip());
+	CHECKM(!P.fa.join && !P.fb.join, "CTRL[2] is Game Boy 2P only");
+}
+
+static void test_arcade_rejects()
+{
+	printf("arcade: other ROM set, core version, NVRAM, other console\n");
+	{
+		Pair P(3, Timing(), SYS_ARCADE, SYS_ARCADE);
+		LocalInfo jb = make_info(SYS_ARCADE);
+		jb.rom_md5[5] ^= 1; memcpy(jb.rom2_md5, jb.rom_md5, 16);
+		P.b.set_local(jb);
+		P.run_until([&] { return P.b.failed(); }, 20000);
+		CHECKM(P.b.failed() && strstr(P.b.message(), "Different ROM set"), "rom: %s", P.b.message());
+	}
+	{
+		Pair P(3, Timing(), SYS_ARCADE, SYS_ARCADE);
+		LocalInfo jb = make_info(SYS_ARCADE);
+		jb.core_build[3] ^= 1;                    // update_all gave one side a newer core
+		P.b.set_local(jb);
+		P.run_until([&] { return P.b.failed(); }, 20000);
+		CHECKM(P.b.failed() && strstr(P.b.message(), "core version"), "core: %s", P.b.message());
+	}
+	{
+		Pair P(3, Timing(), SYS_ARCADE, SYS_ARCADE);
+		LocalInfo jb = make_info(SYS_ARCADE);
+		jb.rom_region = 1;
+		P.b.set_local(jb);
+		P.run_until([&] { return P.b.failed(); }, 20000);
+		CHECKM(P.b.failed() && strstr(P.b.message(), "NVRAM"), "nvram: %s", P.b.message());
+		CHECK(P.fb.frame == 0);
+	}
+	for (System other : { SYS_NES, SYS_SNES, SYS_GB2P })
+	{
+		Pair P(3, Timing(), SYS_ARCADE, other);
+		P.run_until([&] { return P.b.failed(); }, 20000);
+		CHECKM(P.b.failed() && strstr(P.b.message(), "another console"), "join %d: %s", other, P.b.message());
+		CHECK(P.fa.frame == 0 && P.fb.frame == 0);
+	}
+}
+
+static void test_arcade_record_replay()
+{
+	printf("arcade: record and replay keep the DIP switches\n");
+	Recording rec;
+	rec.system = SYS_ARCADE;
+	FakeFpga f1(0, SYS_ARCADE);
+	Session r(M_RECORD, 4, f1.mb, nullptr, &rec, 9);
+	LocalInfo li = make_info(SYS_ARCADE);
+	li.dip = 0xBEEF;
+	r.set_local(li);
+	uint64_t now = 0;
+	while (f1.frame < 600 && now < 60000)
+	{
+		now++;
+		f1.step(now); r.step(now);
+		if (r.reload_requested() && now % 40 == 0) r.reload_done(now);
+	}
+	r.stop(now, "done");
+	CHECK(f1.frame >= 600 && rec.dip == 0xBEEF);
+
+	FakeFpga f2(0, SYS_ARCADE);
+	Session p(M_REPLAY, 2, f2.mb, nullptr, &rec, 9);
+	p.set_local(make_info(SYS_ARCADE));          // other DIP switches now: the recording's win
+	now = 0;
+	while (p.phase() != PH_DONE && now < 60000)
+	{
+		now++;
+		f2.step(now); p.step(now);
+		if (p.reload_requested() && now % 40 == 0) p.reload_done(now);
+	}
+	CHECKM(!p.failed() && strstr(p.message(), "replay OK"), "replay: %s", p.message());
+	CHECKM(p.dip() == 0xBEEF, "replay dip %llx", (unsigned long long)p.dip());
+}
+
 int main()
 {
 	test_packets();
@@ -803,6 +925,11 @@ int main()
 	test_gb2p_session();
 	test_gb2p_rejects();
 	test_gb2p_record_replay();
+	test_arcade_words();
+	test_arcade_packets();
+	test_arcade_session();
+	test_arcade_rejects();
+	test_arcade_record_replay();
 
 	if (g_fail) { printf("FAIL: %d of %d checks\n", g_fail, g_checks); return 1; }
 	printf("PASS: %d checks\n", g_checks);

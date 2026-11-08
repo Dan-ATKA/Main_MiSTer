@@ -20,6 +20,7 @@
 #include "../../../file_io.h"
 #include "../../../spi.h"
 #include "../../../user_io.h"
+#include "../../arcade/mra_loader.h"
 #include "fake_fpga.h"
 
 using namespace netplay;
@@ -27,8 +28,11 @@ using namespace netplay;
 static FakeFpga   *fpga;
 static std::string workdir;
 static int         reloads = 0;
-// NP_SYSTEM=snes: the SNES core (SPEC.md 10); NP_SYSTEM=gb2p: Game Boy 2P (SPEC.md 11); else NES
-static bool        snes = false, gb2p = false;
+// NP_SYSTEM=snes: the SNES core (SPEC.md 10); NP_SYSTEM=gb2p: Game Boy 2P (SPEC.md 11);
+// NP_SYSTEM=arcade: a jtframe arcade core loaded from an MRA (SPEC.md 12); else NES
+static bool        snes = false, gb2p = false, arcade = false;
+static sw_struct   sw;                      // arcade: the DIP switches as mra_loader keeps them
+static std::string dip_sends;               // arcade: what went to the core, in order
 // NP_TWO=1 (gb2p): two games, game.gb into both Game Boys, then game2.gb into gb2
 static bool        two = false;
 static uint32_t    status6 = 0;             // GB2P "Rom for second GB"
@@ -38,8 +42,18 @@ static int         spi_cmd = -1, spi_words = 0;
 
 // --- stubs for the MiSTer functions netplay.cpp uses ------------------------
 
-char *user_io_get_core_name(int) { static char n[] = "NES", sn[] = "SNES", g[] = "GAMEBOY2P"; return gb2p ? g : snes ? sn : n; }
+char *user_io_get_core_name(int) { static char n[] = "NES", sn[] = "SNES", g[] = "GAMEBOY2P", a[] = "JTBUBL"; return arcade ? a : gb2p ? g : snes ? sn : n; }
 char *user_io_get_core_path(const char *, int) { static char p[] = "games/NES", sp[] = "games/SNES", g[] = "games/GAMEBOY2P"; return gb2p ? g : snes ? sp : p; }
+char is_arcade() { return arcade; }
+
+sw_struct *arcade_sw() { return &sw; }
+void arcade_sw_send()
+{
+	char b[24];
+	snprintf(b, sizeof(b), "%s%llx", dip_sends.empty() ? "" : ",", (unsigned long long)sw.dip_cur);
+	dip_sends += b;
+	netplay_note_dip();                     // as the real one
+}
 
 // The RAM folder for server games is a plain folder here (no root needed).
 extern "C" int mount(const char *, const char *, const char *, unsigned long, const void *) { return 0; }
@@ -48,14 +62,17 @@ extern "C" int umount2(const char *, int) { return 0; }
 char *user_io_get_confstr(int index)
 {
 	static char a[] = "NES", sa[] = "SNES", ga[] = "GAMEBOY2P", b[] = "V,v261030";
+	static char aa[] = "JTBUBL", an[] = "O[127:126],Netplay,netplay.ini,Off,Host,Join";
+	if (arcade) return index == 0 ? aa : index == 1 ? an : index == 2 ? b : nullptr;
 	return index == 0 ? (gb2p ? ga : snes ? sa : a) : index == 1 ? b : nullptr;
 }
 
-static uint32_t osd_netplay = 0;            // NES [89:88], SNES [59:58], GB2P [47:46]: 0 = netplay.ini, 2 Host, 3 Join
+static uint32_t osd_netplay = 0;            // NES [89:88], SNES [59:58], GB2P [47:46], arcade [127:126]: 0 = netplay.ini, 2 Host, 3 Join
 
 uint32_t user_io_status_get(const char *opt, int)
 {
-	if (!strcmp(opt, gb2p ? "[47:46]" : snes ? "[59:58]" : "[89:88]")) return osd_netplay;
+	if (!strcmp(opt, arcade ? "[127:126]" : gb2p ? "[47:46]" : snes ? "[59:58]" : "[89:88]")) return osd_netplay;
+	if (arcade) return 0;
 	if (gb2p) return !strcmp(opt, "[6]") ? status6 : 0;
 	if (snes && (!strcmp(opt, "[22:21]") || !strcmp(opt, "[45:44]"))) return 1;   // WRAM/ARAM 00FF
 	if (!strcmp(opt, "[66:65]")) return 1;   // RAM Clear $00
@@ -104,7 +121,7 @@ void Info(const char *message, int, int, int, int) { printf("[osd] %s\n", messag
 
 void *shmem_map(uint32_t phys, uint32_t)
 {
-	if (phys != mailbox_phys(gb2p ? SYS_GB2P : snes ? SYS_SNES : SYS_NES)) { printf("[harness] wrong mailbox address %08x\n", phys); return nullptr; }
+	if (phys != mailbox_phys(arcade ? SYS_ARCADE : gb2p ? SYS_GB2P : snes ? SYS_SNES : SYS_NES)) { printf("[harness] wrong mailbox address %08x\n", phys); return nullptr; }
 	return fpga->own;
 }
 
@@ -135,10 +152,75 @@ static void make_rom(const char *path, int salt = 0)   // same bytes on both sid
 	fclose(f);
 }
 
+// Arcade (SPEC.md 12): no ROM file and no reload. The MRA load is what
+// mra_loader does: each ROM index's md5, the player's DIP switches, then the
+// MRA. NP_DIP=hex: this side's DIP switches (the join's differ by default; the
+// host's must be used, and the join's come back when the session is over).
+// NP_ROMSALT=n: another ROM set here (the handshake must refuse it).
+static int run_arcade(bool host, bool osd, uint32_t want)
+{
+	fpga = new FakeFpga(host ? 0 : 1, SYS_ARCADE);
+	netplay_start();
+	uint8_t m0[16], m1[16];
+	memset(m0, 0x11 + (getenv("NP_ROMSALT") ? atoi(getenv("NP_ROMSALT")) : 0), 16);
+	memset(m1, 0x22, 16);
+	uint64_t own = getenv("NP_DIP") ? strtoull(getenv("NP_DIP"), nullptr, 16) : host ? 0xFFFF : 0xF7FF;
+	sw.dip_num = 2;
+	sw.dip_cur = own;
+	sw.dip_saved = own;                        // what the player's .dip file holds
+	netplay_note_arcade_rom(0, m0);
+	netplay_note_arcade_rom(1, m1);
+	arcade_sw_send();                          // mra_loader sends the DIP switches before the end
+	netplay_note_arcade("/media/fat/_Arcade/Bubble Bobble (Japan, Ver 0.1).mra", 0);
+	// NP_OSD: netplay.ini says off; the OSD option, set after the MRA is loaded, starts it
+	if (osd)
+	{
+		for (int i = 0; i < 20; i++) { netplay_poll(); usleep(1000); }
+		osd_netplay = host ? 2 : 3;
+	}
+
+	uint64_t t0 = now_ms();
+	uint64_t dip_run = 0;
+	bool saved_ok = true;
+	while (fpga->frame < want && now_ms() - t0 < 60000)
+	{
+		fpga->step(now_ms());
+		netplay_poll();
+		if (fpga->frame > 10) dip_run = sw.dip_cur;
+		if (sw.dip_saved != sw.dip_cur) saved_ok = false;   // the OSD would save the session's as the player's
+		usleep(500);
+	}
+	uint32_t reached = fpga->frame;
+	for (uint64_t t = now_ms(); now_ms() - t < 500; usleep(500)) { fpga->step(now_ms()); netplay_poll(); }
+	// the session ends here (OSD Off): the player's own DIP switches come back
+	osd_netplay = 1;
+	for (uint64_t t = now_ms(); now_ms() - t < 300; usleep(1000)) { fpga->step(now_ms()); netplay_poll(); }
+	uint64_t dip_after = sw.dip_cur;
+	netplay_stop();
+
+	uint64_t digest = 1469598103934665603ULL;
+	uint32_t n = 0;
+	for (auto &p : fpga->seen)
+	{
+		if (n++ >= want) break;
+		digest = (digest ^ p.first) * 1099511628211ULL;
+		digest = (digest ^ p.second) * 1099511628211ULL;
+	}
+	digest = (digest ^ dip_run) * 1099511628211ULL;   // both must have played with the host's
+	bool ok = reached >= want && reloads == 0 && dip_after == own && !fpga->join && saved_ok && sw.dip_saved == own;
+	if (!saved_ok || sw.dip_saved != own) printf("[harness] dip_saved wrong: the .dip file would change\n");
+	if (dip_after != own) printf("[harness] DIP switches %llx after the session, own %llx\n", (unsigned long long)dip_after, (unsigned long long)own);
+	printf("[harness] dip sends %s\n", dip_sends.c_str());
+	printf("RESULT frames=%u stalls=%u reloads=%d dip=%llx digest=%016llx\n", reached, fpga->stalls, reloads,
+	       (unsigned long long)dip_run, (unsigned long long)digest);
+	return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
 	snes = getenv("NP_SYSTEM") && !strcasecmp(getenv("NP_SYSTEM"), "snes");
 	gb2p = getenv("NP_SYSTEM") && !strcasecmp(getenv("NP_SYSTEM"), "gb2p");
+	arcade = getenv("NP_SYSTEM") && !strcasecmp(getenv("NP_SYSTEM"), "arcade");
 	two = gb2p && getenv("NP_TWO") != nullptr;
 	const char *sysdir = gb2p ? "GAMEBOY2P" : snes ? "SNES" : "NES", *ext = gb2p ? ".gb" : snes ? ".sfc" : ".nes";
 	if (argc == 4 && !strcmp(argv[1], "makerom")) { make_rom(argv[2], atoi(argv[3])); return 0; }
@@ -148,7 +230,7 @@ int main(int argc, char **argv)
 	workdir = argv[2];
 	// NP_OSD=1: netplay.ini says mode=off, the OSD "Netplay" option picks host/join
 	bool osd = getenv("NP_OSD") != nullptr;
-	if (osd) osd_netplay = host ? 2 : 3;
+	if (osd && !arcade) osd_netplay = host ? 2 : 3;   // arcade: set after the MRA, below
 	uint32_t want = (uint32_t)atoi(argv[3]);
 
 	// NP_SERVER=host:port key: a netplay-server lobby. The host loads a game the
@@ -158,7 +240,7 @@ int main(int argc, char **argv)
 	// NP_DIRECT=no: no hole punching, everything through the server.
 	const char *server = getenv("NP_SERVER");
 	const char *key = getenv("NP_KEY");
-	bool autojoin = getenv("NP_AUTOJOIN") != nullptr;
+	bool autojoin = getenv("NP_AUTOJOIN") != nullptr || arcade;   // arcade: no room folder (SPEC.md 12.5)
 	FILE *f = fopen(getFullPath("netplay.ini"), "w");
 	const char *mode = osd ? "off" : host ? "host" : (server && !autojoin) ? "off" : "join";
 	fprintf(f, "; test\n[netplay]\nmode = %s ; comment\npeer=%s\nport=47845\ndelay=3\n",
@@ -168,6 +250,8 @@ int main(int argc, char **argv)
 		        getenv("NP_NAME") ? getenv("NP_NAME") : host ? "P\xc3\xa4r/../Host" : "Join\tor",
 		        getenv("NP_DIRECT") ? getenv("NP_DIRECT") : "yes");
 	fclose(f);
+
+	if (arcade) return run_arcade(host, osd, want);
 
 	std::string game = std::string("game") + ext;
 	if (server)

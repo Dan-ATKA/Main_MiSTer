@@ -11,6 +11,7 @@ mkdir -p "$tmp/host" "$tmp/join"
 case "${NP_SYSTEM:-}" in
 	snes) sysdir=SNES; ext=sfc ;;
 	gb2p) sysdir=GB; ext=gb ;;
+	arcade) sysdir=; ext=nes ;;   # nothing from the server: the games are MRA files
 	*)    sysdir=; ext=nes ;;
 esac
 
