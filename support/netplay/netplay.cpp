@@ -2169,11 +2169,23 @@ void netplay_poll(void)
 	// change of the OSD option starts (or stops) one (SPEC.md 12.2)
 	if (core_armed && core_sys == SYS_ARCADE && !arc_xml.empty())
 	{
+		// Stepping through Off, Host, Join in the OSD must not start and stop
+		// sessions: the choice counts once the OSD is closed, or after it has
+		// stood for 1.5 s with the OSD open.
+		static uint32_t pend = ~0u;
+		static uint64_t pend_t = 0;
 		uint32_t o = user_io_status_get(osd_netplay_bits());
-		if (o != arc_osd_seen)
+		if (o == arc_osd_seen) pend = ~0u;
+		else
 		{
-			arc_osd_seen = o;
-			begin_session(arc_xml.c_str(), 0, 0);
+			uint64_t t = now_ms();
+			if (o != pend) { pend = o; pend_t = t; }
+			if (!user_io_osd_is_visible() || t - pend_t >= 1500)
+			{
+				arc_osd_seen = o;
+				pend = ~0u;
+				begin_session(arc_xml.c_str(), 0, 0);
+			}
 		}
 	}
 

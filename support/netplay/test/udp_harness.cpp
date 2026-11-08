@@ -74,6 +74,8 @@ char *user_io_get_confstr(int index)
 
 static uint32_t osd_netplay = 0;            // NES [89:88], SNES [59:58], GB2P [47:46], arcade [127:126]: 0 = netplay.ini, 2 Host, 3 Join
 
+static bool osd_visible = false;            // NP_OSD_STEPS: the OSD is open while the option changes
+char user_io_osd_is_visible() { return osd_visible; }
 uint32_t user_io_status_get(const char *opt, int)
 {
 	if (!strcmp(opt, arcade ? "[127:126]" : gb2p ? "[47:46]" : snes ? "[59:58]" : "[89:88]")) return osd_netplay;
@@ -223,7 +225,22 @@ static int run_arcade(bool host, bool osd, uint32_t want)
 	if (osd)
 	{
 		for (int i = 0; i < 20; i++) { netplay_poll(); usleep(1000); }
+		if (getenv("NP_OSD_STEPS"))
+		{
+			// the player steps through the option with the OSD open: past the
+			// other choice first (it must not start a session), then on to theirs
+			osd_visible = true;
+			osd_netplay = host ? 3 : 2;
+			for (uint64_t t = now_ms(); now_ms() - t < 1000; usleep(1000)) { fpga->step(now_ms()); netplay_poll(); }
+			osd_netplay = 1;
+			for (uint64_t t = now_ms(); now_ms() - t < 200; usleep(1000)) { fpga->step(now_ms()); netplay_poll(); }
+		}
 		osd_netplay = host ? 2 : 3;
+		if (getenv("NP_OSD_STEPS"))
+		{
+			for (uint64_t t = now_ms(); now_ms() - t < 2000; usleep(1000)) { fpga->step(now_ms()); netplay_poll(); }
+			osd_visible = false;
+		}
 	}
 
 	uint64_t t0 = now_ms();
