@@ -1196,6 +1196,8 @@ static std::string                      my_room;      // the room we host: not l
 // restarts Main, so the folder stays mounted across netplay_stop() and the room
 // is read back from the file, not from room_files.
 static bool                             arc_lobby = false;   // the lobby serves an arcade core
+static bool                             arc_menu = false;    // ... from the main menu: rooms of every jtframe core
+static bool                             menu_tried = false;  // the menu lobby was considered (once per Main start)
 static std::mutex                       arc_mtx;
 static std::map<std::string, std::string> arc_mras;          // lower-case MRA name (no .mra) -> path
 static const char                       ARC_TAG[] = "<!-- netplay room: ";
@@ -1389,7 +1391,7 @@ static void update_rooms(const std::string &list)
 			else if (f[k].size() < 200) f[k] += c;
 		}
 		bool two = core_sys == SYS_GB2P && is_hex(f[3], 64);
-		if (k != 6 || !is_hex(f[0], 8) || f[1] != "waiting" || strcasecmp(f[2].c_str(), srv_core.c_str()) || !(two || is_hex(f[3], 32))) continue;
+		if (k != 6 || !is_hex(f[0], 8) || f[1] != "waiting" || (arc_menu ? strncasecmp(f[2].c_str(), "JT", 2) : strcasecmp(f[2].c_str(), srv_core.c_str())) || !(two || is_hex(f[3], 32))) continue;
 		if (f[0] == mine) continue;
 		count++;
 
@@ -1630,6 +1632,7 @@ static void server_games_stop()
 	if (srv_mounted && !arc_lobby) umount2(np_dir.c_str(), MNT_DETACH);   // the games and rooms are gone with it
 	srv_mounted = false;
 	arc_lobby = false;
+	arc_menu = false;
 }
 
 // The netplay thread tells the lobby which room it hosts (not listed), and
@@ -2143,6 +2146,23 @@ void netplay_stop(void)
 
 void netplay_poll(void)
 {
+	// The main menu keeps the arcade rooms in _Arcade/_Netplay up to date
+	// (SPEC.md 12.5), so a player sees them before loading any MRA. Loading
+	// one stops it (netplay_stop() on the core change; the folder stays).
+	if (!core_armed && !thread_running && !menu_tried && is_menu())
+	{
+		menu_tried = true;
+		cfg = Config();
+		load_config(&cfg);
+		if (cfg.server[0])
+		{
+			core_sys = SYS_ARCADE;
+			core_name.clear();
+			srv_core.clear();                // /rooms without core: all of them, filtered on JT*
+			arc_menu = true;
+			server_games_start();
+		}
+	}
 	if (!thread_running && !core_armed) return;   // lobby messages come before any session
 
 	// Arcade: there is no game load to start a session after the MRA, so a

@@ -45,6 +45,8 @@ static int         spi_cmd = -1, spi_words = 0;
 char *user_io_get_core_name(int) { static char n[] = "NES", sn[] = "SNES", g[] = "GAMEBOY2P", a[] = "JTBUBL"; return arcade ? a : gb2p ? g : snes ? sn : n; }
 char *user_io_get_core_path(const char *, int) { static char p[] = "games/NES", sp[] = "games/SNES", g[] = "games/GAMEBOY2P"; return gb2p ? g : snes ? sp : p; }
 char is_arcade() { return arcade; }
+static bool menu_mode = false;              // NP_MENU: the join starts in the main menu
+char is_menu() { return menu_mode; }
 
 sw_struct *arcade_sw() { return &sw; }
 void arcade_sw_send()
@@ -175,7 +177,10 @@ static int run_arcade(bool host, bool osd, uint32_t want)
 	// through a server without NP_AUTOJOIN: the join picks the host's room in
 	// _Arcade/_Netplay, which reloads the core and restarts Main (SPEC.md 12.5)
 	bool pick = getenv("NP_SERVER") && !host && !getenv("NP_AUTOJOIN");
-	netplay_start();
+	// NP_MENU: the join is in the main menu (no core, no MRA): the menu lobby lists the rooms
+	bool menu = pick && getenv("NP_MENU");
+	menu_mode = menu;
+	if (!menu) netplay_start();
 	uint8_t m0[16], m1[16];
 	memset(m0, 0x11 + (getenv("NP_ROMSALT") ? atoi(getenv("NP_ROMSALT")) : 0), 16);
 	memset(m1, 0x22, 16);
@@ -186,7 +191,7 @@ static int run_arcade(bool host, bool osd, uint32_t want)
 	netplay_note_arcade_rom(0, m0);
 	netplay_note_arcade_rom(1, m1);
 	arcade_sw_send();                          // mra_loader sends the DIP switches before the end
-	netplay_note_arcade(mra.c_str(), 0);
+	if (!menu) netplay_note_arcade(mra.c_str(), 0);
 	if (pick)
 	{
 		std::string dir = getFullPath("_Arcade/_Netplay"), room;
@@ -207,6 +212,7 @@ static int run_arcade(bool host, bool osd, uint32_t want)
 		printf("[harness] room file: %s\n", room.c_str());
 		// loading it: core reload, Main restarts (netplay_stop, netplay_start), the MRA loads
 		netplay_stop();
+		menu_mode = false;
 		netplay_start();
 		netplay_note_arcade_rom(0, m0);
 		netplay_note_arcade_rom(1, m1);
