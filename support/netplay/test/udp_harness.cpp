@@ -116,6 +116,7 @@ int user_io_file_tx(const char *name, unsigned char index, char opensave, char, 
 const char *getFullPath(const char *name)
 {
 	static char buf[1024];
+	if (name[0] == '/') return name;           // as the real one: absolute paths stay
 	snprintf(buf, sizeof(buf), "%s/%s", workdir.c_str(), name);
 	return buf;
 }
@@ -163,6 +164,17 @@ static void make_rom(const char *path, int salt = 0)   // same bytes on both sid
 static int run_arcade(bool host, bool osd, uint32_t want)
 {
 	fpga = new FakeFpga(host ? 0 : 1, SYS_ARCADE);
+	// the player's own MRA (the room MRAs are copies of it)
+	mkdir(getFullPath("_Arcade"), 0755);
+	std::string mra = getFullPath("_Arcade/Bubble Bobble (Japan, Ver 0.1).mra");
+	if (FILE *m = fopen(mra.c_str(), "w"))
+	{
+		fprintf(m, "<misterromdescription>\n    <name>Bubble Bobble (Japan, Ver 0.1)</name>\n    <rbf>jtbubl</rbf>\n</misterromdescription>\n");
+		fclose(m);
+	}
+	// through a server without NP_AUTOJOIN: the join picks the host's room in
+	// _Arcade/_Netplay, which reloads the core and restarts Main (SPEC.md 12.5)
+	bool pick = getenv("NP_SERVER") && !host && !getenv("NP_AUTOJOIN");
 	netplay_start();
 	uint8_t m0[16], m1[16];
 	memset(m0, 0x11 + (getenv("NP_ROMSALT") ? atoi(getenv("NP_ROMSALT")) : 0), 16);
@@ -174,7 +186,33 @@ static int run_arcade(bool host, bool osd, uint32_t want)
 	netplay_note_arcade_rom(0, m0);
 	netplay_note_arcade_rom(1, m1);
 	arcade_sw_send();                          // mra_loader sends the DIP switches before the end
-	netplay_note_arcade("/media/fat/_Arcade/Bubble Bobble (Japan, Ver 0.1).mra", 0);
+	netplay_note_arcade(mra.c_str(), 0);
+	if (pick)
+	{
+		std::string dir = getFullPath("_Arcade/_Netplay"), room;
+		for (uint64_t t = now_ms(); room.empty() && now_ms() - t < 10000; usleep(10000))
+		{
+			netplay_poll();
+			if (DIR *d = opendir(dir.c_str()))
+			{
+				while (dirent *e = readdir(d))
+				{
+					std::string n = e->d_name;
+					if (n.size() > 4 && n.compare(n.size() - 4, 4, ".mra") == 0) room = n;
+				}
+				closedir(d);
+			}
+		}
+		if (room.empty()) { printf("[harness] no room in _Arcade/_Netplay\n"); return 1; }
+		printf("[harness] room file: %s\n", room.c_str());
+		// loading it: core reload, Main restarts (netplay_stop, netplay_start), the MRA loads
+		netplay_stop();
+		netplay_start();
+		netplay_note_arcade_rom(0, m0);
+		netplay_note_arcade_rom(1, m1);
+		arcade_sw_send();
+		netplay_note_arcade((dir + "/" + room).c_str(), 0);
+	}
 	// NP_OSD: netplay.ini says off; the OSD option, set after the MRA is loaded, starts it
 	if (osd)
 	{
@@ -243,7 +281,7 @@ int main(int argc, char **argv)
 	// NP_DIRECT=no: no hole punching, everything through the server.
 	const char *server = getenv("NP_SERVER");
 	const char *key = getenv("NP_KEY");
-	bool autojoin = getenv("NP_AUTOJOIN") != nullptr || arcade;   // arcade: no room folder (SPEC.md 12.5)
+	bool autojoin = getenv("NP_AUTOJOIN") != nullptr;
 	FILE *f = fopen(getFullPath("netplay.ini"), "w");
 	const char *mode = osd ? "off" : host ? "host" : (server && !autojoin) ? "off" : "join";
 	fprintf(f, "; test\n[netplay]\nmode = %s ; comment\npeer=%s\nport=47845\ndelay=3\n",

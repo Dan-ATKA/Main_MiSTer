@@ -58,7 +58,10 @@ if [ $ok -eq 1 ] && [ -n "${NP_SERVER_BIN:-}" ]; then
 	if [ -z "${NP_AUTOJOIN:-}" ]; then
 		# Game Boy 2P room names keep the extension (it picks GBC or DMG mode)
 		if [ "${NP_SYSTEM:-}" = gb2p ]; then g1=game.$ext g2=game2.$ext; else g1=game g2=game2; fi
-		if [ -n "${NP_TWO:-}" ]; then
+		if [ "${NP_SYSTEM:-}" = arcade ]; then
+			grep -q "room file: Par..Host - Bubble Bobble (Japan, Ver 0.1).mra" "$tmp/join.log" || { echo "join: room file name"; ok=0; }
+			grep -q "room file" "$tmp/host.log" && { echo "host: listed its own room"; ok=0; }
+		elif [ -n "${NP_TWO:-}" ]; then
 			grep -qE "room file: Par..Host - $g1 \+ $g2/game2?\.$ext" "$tmp/join.log" || { echo "join: room file name"; ok=0; }
 		else
 			grep -q "room file: Par..Host - $g1/game.$ext" "$tmp/join.log" || { echo "join: room file name"; ok=0; }
