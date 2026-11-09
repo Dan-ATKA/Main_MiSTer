@@ -42,7 +42,8 @@ static int         spi_cmd = -1, spi_words = 0;
 
 // --- stubs for the MiSTer functions netplay.cpp uses ------------------------
 
-char *user_io_get_core_name(int) { static char n[] = "NES", sn[] = "SNES", g[] = "GAMEBOY2P", a[] = "JTBUBL"; return arcade ? a : gb2p ? g : snes ? sn : n; }
+// arcade: the MRA's set name, and with orig the core's own name (as Main has them)
+char *user_io_get_core_name(int orig) { static char n[] = "NES", sn[] = "SNES", g[] = "GAMEBOY2P", a[] = "bublboblr", ao[] = "JTBUBL"; return arcade ? (orig ? ao : a) : gb2p ? g : snes ? sn : n; }
 char *user_io_get_core_path(const char *, int) { static char p[] = "games/NES", sp[] = "games/SNES", g[] = "games/GAMEBOY2P"; return gb2p ? g : snes ? sp : p; }
 char is_arcade() { return arcade; }
 static bool menu_mode = false;              // NP_MENU: the join starts in the main menu

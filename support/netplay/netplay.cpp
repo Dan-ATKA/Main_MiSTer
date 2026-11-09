@@ -1037,6 +1037,14 @@ static std::string clean_file(const std::string &in, size_t max)
 	return out;
 }
 
+// A room's core field: NES, SNES and GB2P are the consoles; anything else is an
+// arcade core (its own name, "JTBUBL"). Its game must still match one of the
+// player's MRAs (SPEC.md 12.5).
+static bool is_arcade_core(const std::string &c)
+{
+	return !c.empty() && strcasecmp(c.c_str(), "NES") && strcasecmp(c.c_str(), "SNES") && strcasecmp(c.c_str(), "GB2P");
+}
+
 static bool is_hex(const std::string &s, size_t n)
 {
 	return s.size() == n && s.find_first_not_of("0123456789abcdef") == std::string::npos;
@@ -1391,7 +1399,7 @@ static void update_rooms(const std::string &list)
 			else if (f[k].size() < 200) f[k] += c;
 		}
 		bool two = core_sys == SYS_GB2P && is_hex(f[3], 64);
-		if (k != 6 || !is_hex(f[0], 8) || f[1] != "waiting" || (arc_menu ? strncasecmp(f[2].c_str(), "JT", 2) : strcasecmp(f[2].c_str(), srv_core.c_str())) || !(two || is_hex(f[3], 32))) continue;
+		if (k != 6 || !is_hex(f[0], 8) || f[1] != "waiting" || (arc_menu ? !is_arcade_core(f[2]) : strcasecmp(f[2].c_str(), srv_core.c_str())) || !(two || is_hex(f[3], 32))) continue;
 		if (f[0] == mine) continue;
 		count++;
 
@@ -2123,7 +2131,9 @@ void netplay_start(void)
 	cfg = Config();
 	load_config(&cfg);
 	core_name = user_io_get_core_name();
-	srv_core = core_sys == SYS_GB2P ? "GB2P" : core_name;
+	// arcade: the core's own name (the OSD's title, "JTBUBL"), the same for every
+	// MRA; core_name is the MRA's set name, which differs per version of a game
+	srv_core = core_sys == SYS_GB2P ? "GB2P" : core_sys == SYS_ARCADE ? user_io_get_core_name(1) : core_name;
 	gb_rom1.clear(); gb_rom2.clear();   // gb_boot already holds the boot ROMs of this core load
 	arc_xml.clear(); arc_roms.clear(); arc_pending = false; dip_applied = false;
 	core_armed = true;
@@ -2158,7 +2168,7 @@ void netplay_poll(void)
 		{
 			core_sys = SYS_ARCADE;
 			core_name.clear();
-			srv_core.clear();                // /rooms without core: all of them, filtered on JT*
+			srv_core.clear();                // /rooms without core: all of them, the arcade ones kept
 			arc_menu = true;
 			server_games_start();
 		}
