@@ -2858,6 +2858,9 @@ int user_io_file_tx(const char* name, unsigned char index, char opensave, char m
 	fileTYPE f = {};
 	static uint8_t buf[4096];
 
+	// netplay: an arcade room picked in the core's OSD is joined, not sent
+	if (netplay_take_file(name, index)) return 1;
+
 	if (!FileOpen(&f, name, mute)) return 0;
 
 	uint32_t bytes2send = f.size;

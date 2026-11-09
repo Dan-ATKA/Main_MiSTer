@@ -15,6 +15,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <string>
+#include <vector>
 
 #include "../netplay.h"
 #include "../../../file_io.h"
@@ -182,6 +183,9 @@ static int run_arcade(bool host, bool osd, uint32_t want)
 	bool pick = getenv("NP_SERVER") && !host && !getenv("NP_AUTOJOIN");
 	// NP_MENU: the join is in the main menu (no core, no MRA): the menu lobby lists the rooms
 	bool menu = pick && getenv("NP_MENU");
+	// NP_INCORE: the join picks the room in the core's OSD "Join room" (F9):
+	// no core reload, nothing sent to the core (SPEC.md 12.5)
+	bool incore = pick && getenv("NP_INCORE");
 	menu_mode = menu;
 	if (!menu) netplay_start();
 	uint8_t m0[16], m1[16];
@@ -195,24 +199,41 @@ static int run_arcade(bool host, bool osd, uint32_t want)
 	netplay_note_arcade_rom(1, m1);
 	arcade_sw_send();                          // mra_loader sends the DIP switches before the end
 	if (!menu) netplay_note_arcade(mra.c_str(), 0);
+	std::string dir = getFullPath("_Arcade/_Netplay"), room;
 	if (pick)
 	{
-		std::string dir = getFullPath("_Arcade/_Netplay"), room;
+		// NP_DECOY: another host waits with the same game; the join must wait for
+		// both rooms and pick the right one (a join without a room is refused then)
+		size_t want_rooms = getenv("NP_DECOY") ? 2 : 1;
 		for (uint64_t t = now_ms(); room.empty() && now_ms() - t < 10000; usleep(10000))
 		{
 			netplay_poll();
+			std::vector<std::string> all;
 			if (DIR *d = opendir(dir.c_str()))
 			{
 				while (dirent *e = readdir(d))
 				{
 					std::string n = e->d_name;
-					if (n.size() > 4 && n.compare(n.size() - 4, 4, ".mra") == 0) room = n;
+					if (n.size() > 4 && n.compare(n.size() - 4, 4, ".mra") == 0) all.push_back(n);
 				}
 				closedir(d);
 			}
+			if (all.size() >= want_rooms)
+				for (const std::string &n : all) if (n.find("Host - ") != std::string::npos) room = n;
 		}
 		if (room.empty()) { printf("[harness] no room in _Arcade/_Netplay\n"); return 1; }
 		printf("[harness] room file: %s\n", room.c_str());
+	}
+	if (incore)
+	{
+		// the OSD entry browses the room folder, and the pick joins without a reload
+		const char *rd = netplay_rooms_dir(9);
+		if (!rd || strcmp(rd, "_Arcade/_Netplay")) { printf("[harness] Join room browses %s\n", rd ? rd : "(null)"); return 1; }
+		if (netplay_rooms_dir(1)) { printf("[harness] another OSD entry taken for rooms\n"); return 1; }
+		if (!netplay_take_file((std::string(rd) + "/" + room).c_str(), 9)) { printf("[harness] the room pick went to the core\n"); return 1; }
+	}
+	else if (pick)
+	{
 		// loading it: core reload, Main restarts (netplay_stop, netplay_start), the MRA loads
 		netplay_stop();
 		menu_mode = false;

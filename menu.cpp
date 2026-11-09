@@ -479,6 +479,7 @@ static int changeDir(char *dir)
 }
 
 static const char *home_dir = NULL;
+static const char *np_home = NULL;   // netplay: SelectFile's home is the arcade room folder
 static char filter[256] = {};
 static unsigned long filter_typing_timer = 0;
 
@@ -516,6 +517,7 @@ void SelectFile(const char* path, const char* pFileExt, int Options, unsigned ch
 			(is_pce() && !strncasecmp(pFileExt, "CUE", 3)) ? PCECD_DIR :
 			(is_neogeo() && !strncasecmp(pFileExt, "CUE", 3)) ? NEOCD_DIR :
 			NULL, 1);
+		if (np_home) home = np_home;
 		home_dir = strrchr(home, '/');
 		if (home_dir) home_dir++;
 		else home_dir = home;
@@ -2674,7 +2676,19 @@ void HandleUI(void)
 						}
 
 						if (!mgl->done) menustate = MENU_GENERIC_FILE_SELECTED;
-						else if (select) SelectFile(Selected_F[ioctl_index & 15], ext, fs_Options, fs_MenuSelect, fs_MenuCancel);
+						else if (select)
+						{
+							// netplay: an arcade core's "Join room" lists the room folder (SPEC.md 12.5)
+							const char *np = netplay_rooms_dir(ioctl_index);
+							if (!np) SelectFile(Selected_F[ioctl_index & 15], ext, fs_Options, fs_MenuSelect, fs_MenuCancel);
+							else if (!*np) MenuHide();     // no server: the message shows
+							else
+							{
+								np_home = np;
+								SelectFile(np, ext, fs_Options, fs_MenuSelect, fs_MenuCancel);
+								np_home = NULL;
+							}
+						}
 						else if (recent_init(ioctl_index)) menustate = MENU_RECENT1;
 					}
 					else if (p[0] == 'S' && (select || recent))

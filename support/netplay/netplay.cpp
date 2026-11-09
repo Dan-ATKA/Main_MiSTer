@@ -1948,6 +1948,34 @@ void netplay_note_file(const char *name, unsigned char index, char opensave)
 	begin_session(name, index, opensave);
 }
 
+// Arcade: the core's OSD "Join room" entry (jtframe, F9 with MRA files) lists
+// the room folder inside the core, as the Load menu does for NES and SNES
+// (SPEC.md 12.5). jtframe does nothing with download index 9; Main never sends it.
+static const unsigned char ARC_ROOMS_INDEX = 9;
+
+const char *netplay_rooms_dir(unsigned char index)
+{
+	if (!core_armed || core_sys != SYS_ARCADE || (index & 0x3F) != ARC_ROOMS_INDEX) return nullptr;
+	if (!cfg.server[0])
+	{
+		post_message("Netplay: rooms need server= in netplay.ini");
+		return "";
+	}
+	return "_Arcade/_Netplay";
+}
+
+bool netplay_take_file(const char *name, unsigned char index)
+{
+	if (own_reload || !core_armed || core_sys != SYS_ARCADE || (index & 0x3F) != ARC_ROOMS_INDEX) return false;
+	std::string full = getFullPath(name), id;
+	if (!cfg.server[0]) post_message("Netplay: rooms need server= in netplay.ini");
+	else if (arc_xml.empty()) post_message("Netplay: load the game's MRA first");
+	else if (user_io_status_get(osd_netplay_bits()) == 1) post_message("Netplay: the OSD says Netplay Off");
+	else if (!in_rooms(full) || !arc_room_id(full, &id)) post_message("Netplay: pick a room from _Netplay");
+	else begin_session(name, 0, 0);    // joins the room in the file; the core stays as it is
+	return true;
+}
+
 // A game load (or, Game Boy 2P, a boot ROM load): a new session with the current game(s)
 static void begin_session(const char *name_in, unsigned char index, char opensave)
 {

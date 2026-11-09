@@ -30,17 +30,25 @@ fi
 
 "$bin" host "$tmp/host" "$frames" > "$tmp/host.log" 2>&1 &
 hp=$!
+# NP_DECOY: a second host waits with the same game (nobody joins it)
+dp=
+if [ -n "${NP_DECOY:-}" ]; then
+	mkdir -p "$tmp/decoy"
+	NP_NAME=Decoy "$bin" host "$tmp/decoy" "$frames" > "$tmp/decoy.log" 2>&1 &
+	dp=$!
+fi
 sleep 0.3
 "$bin" join "$tmp/join" "$frames" > "$tmp/join.log" 2>&1 &
 jp=$!
 wait $hp; hr=$?
 wait $jp; jr=$?
+[ -n "$dp" ] && kill $dp 2>/dev/null
 
 h=$(grep RESULT "$tmp/host.log"); j=$(grep RESULT "$tmp/join.log")
 echo "host: $h"
 echo "join: $j"
 hd=${h##*digest=}; jd=${j##*digest=}
-label="udp${NP_SYSTEM:+ $NP_SYSTEM}${NP_TWO:+ (two games)}${NP_OSD:+ (OSD mode${NP_OSD_STEPS:+, stepping})}${NP_SERVER_BIN:+ (server${NP_MENU:+, room from the menu}${NP_AUTOJOIN:+, Join same game}${NP_DIRECT:+, direct=$NP_DIRECT}${NP_SAV:+, .sav})}"
+label="udp${NP_SYSTEM:+ $NP_SYSTEM}${NP_TWO:+ (two games)}${NP_OSD:+ (OSD mode${NP_OSD_STEPS:+, stepping})}${NP_SERVER_BIN:+ (server${NP_MENU:+, room from the menu}${NP_INCORE:+, Join room in the core}${NP_DECOY:+, two rooms}${NP_AUTOJOIN:+, Join same game}${NP_DIRECT:+, direct=$NP_DIRECT}${NP_SAV:+, .sav})}"
 ok=0
 [ $hr -eq 0 ] && [ $jr -eq 0 ] && [ -n "$hd" ] && [ "$hd" = "$jd" ] && ok=1
 # through a server: the path the session took, and the names
