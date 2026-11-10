@@ -17,7 +17,7 @@ namespace netplay {
 // in HELLO (SPEC.md 11.5). Arcade (jtframe cores) is version 4: version 3
 // plus the DIP switches (SPEC.md 12.4).
 
-enum System : uint8_t { SYS_NES = 0, SYS_SNES = 1, SYS_GB2P = 2, SYS_ARCADE = 3 };
+enum System : uint8_t { SYS_NES = 0, SYS_SNES = 1, SYS_GB2P = 2, SYS_ARCADE = 3, SYS_GBA = 4 };   // SYS_GBA: wireless adapter, not lockstep (SPEC.md 13)
 
 // ---------------------------------------------------------------------------
 // DDR3 mailbox, shared with rtl/netplay.sv of each core

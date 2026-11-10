@@ -57,9 +57,10 @@ test_rfu_link: test_rfu_link.cpp ../rfu_link.cpp ../rfu_link.h ../netplay_sessio
 md5.o: $(ROOT)/lib/md5/md5.c
 	$(CC) -O1 -g -fsanitize=address,undefined -c -o $@ $<
 
-udp_harness: $(ENGINE) ../netplay.cpp ../netplay.h udp_harness.cpp $(HDRS) md5.o
+RFU := ../rfu.cpp ../rfu_mailbox.cpp ../rfu_link.cpp
+udp_harness: $(ENGINE) $(RFU) ../netplay.cpp ../netplay.h udp_harness.cpp $(HDRS) md5.o
 	$(CXX) $(CXXFLAGS) -Wno-psabi -D_FILE_OFFSET_BITS=64 -I$(ROOT) -I$(ROOT)/lib/md5 \
-	  -o $@ $(ENGINE) ../netplay.cpp udp_harness.cpp md5.o -lpthread
+	  -o $@ $(ENGINE) $(RFU) ../netplay.cpp udp_harness.cpp md5.o -lpthread
 
 clean:
 	rm -f test_netplay test_rfu test_rfu_link udp_harness md5.o
