@@ -32,6 +32,9 @@ public:
 	// observation (tests)
 	size_t unacked() const { return out_.size(); }
 	uint32_t resent() const { return resent_; }
+	uint32_t sent() const { return sent_; }
+	uint32_t received() const { return received_; }
+	uint32_t foreign() const { return foreign_; }
 
 private:
 	enum : uint8_t { T_HELLO = 0, T_DATA = 1, T_ACK = 2 };
@@ -50,7 +53,7 @@ private:
 	std::map<uint16_t, std::vector<uint8_t>> early_;   // theirs, ahead of expect_
 	uint64_t last_hello_ = 0, last_ack_ = 0, last_rx_ = 0, now_ = 0;
 	bool ack_due_ = false;
-	uint32_t resent_ = 0;
+	uint32_t resent_ = 0, sent_ = 0, received_ = 0, foreign_ = 0;
 
 	void put(uint8_t type, uint16_t seq, const uint8_t *data, size_t len);
 	void on_ack(uint16_t ack);

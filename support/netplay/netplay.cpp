@@ -685,12 +685,20 @@ static bool              own_reload = false; // main thread only
 
 static std::mutex        msg_mtx;
 static std::deque<std::string> msg_queue;    // shown one after the other, each for a while
+static std::deque<std::string> log_queue;    // only for netplay.log (diagnostics), same mutex
 
 static uint64_t now_ms()
 {
 	timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+// A line for netplay.log only (any thread; the main thread writes the file)
+static void log_line(const char *m)
+{
+	std::lock_guard<std::mutex> g(msg_mtx);
+	if (log_queue.size() < 64) log_queue.push_back(m);
 }
 
 static void post_message(const char *m)
@@ -934,7 +942,8 @@ static void *gba_wireless_thread(void *)
 	bool linked = false;
 	const char *told = nullptr;
 	uint64_t next_frame_us = now_ms() * 1000;
-	uint64_t last_busy = 0;
+	uint64_t last_busy = 0, last_stats = 0;
+	bool lost_told = false;
 
 	while (!quit)
 	{
@@ -1019,7 +1028,7 @@ static void *gba_wireless_thread(void *)
 		if (link)
 		{
 			link->tick(now, [&rfu](const uint8_t *b, size_t n) { rfu.receive(0, b, n); });
-			if (link->connected() && !linked)
+			if (link->connected() && !linked && !lost_told)
 			{
 				linked = true;
 				char text[96];
@@ -1037,7 +1046,20 @@ static void *gba_wireless_thread(void *)
 			if (linked && link->lost(now))
 			{
 				linked = false;
+				lost_told = true;
 				post_message("Netplay: connection lost");
+			}
+			if (lost_told && !link->lost(now)) lost_told = false;   // packets again: say "linked" once more
+			// diagnostics in netplay.log every 10 s (packets each way, the path)
+			if (now - last_stats >= 10000)
+			{
+				last_stats = now;
+				char text[160];
+				snprintf(text, sizeof(text), "wireless: sent %u received %u resent %u unacked %u foreign %u %s%s",
+				         link->sent(), link->received(), link->resent(), (unsigned)link->unacked(), link->foreign(),
+				         udp->via_server() ? (udp->direct() ? "direct" : "via server") : "peer=",
+				         link->connected() ? "" : " (not linked)");
+				log_line(text);
 			}
 		}
 
@@ -2472,6 +2494,28 @@ void netplay_poll(void)
 			msg_queue.pop_front();
 			show = true;
 			t_shown = now;
+		}
+	}
+	// diagnostics lines (log_line) go to the file only
+	{
+		std::deque<std::string> lines;
+		{
+			std::lock_guard<std::mutex> g(msg_mtx);
+			lines.swap(log_queue);
+		}
+		if (!lines.empty())
+		{
+			std::string log = getFullPath("netplay");
+			mkdir(log.c_str(), 0777);
+			log += "/netplay.log";
+			if (FILE *f = fopen(log.c_str(), "a"))
+			{
+				time_t t = time(nullptr);
+				char ts[32];
+				strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", localtime(&t));
+				for (const std::string &l : lines) fprintf(f, "%s %s\n", ts, l.c_str());
+				fclose(f);
+			}
 		}
 	}
 	if (show)

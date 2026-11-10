@@ -26,6 +26,7 @@ void RfuLink::put(uint8_t type, uint16_t seq, const uint8_t *data, size_t len)
 	put16(pkt + 9, (uint16_t)len);
 	if (len) memcpy(pkt + HDR, data, len);
 	t_->send(pkt, HDR + len);
+	sent_++;
 	last_ack_ = now_;
 	ack_due_ = false;
 }
@@ -54,6 +55,7 @@ void RfuLink::tick(uint64_t now_ms, const Deliver &deliver)
 	{
 		if ((size_t)n < HDR || memcmp(buf, MAGIC, 4))
 		{
+			foreign_++;
 			// something else talks to us: a lockstep core, or junk
 			if (n >= 4 && !connected_) refusal_ = "Netplay: the other player is not using the wireless adapter";
 			continue;
@@ -72,6 +74,7 @@ void RfuLink::tick(uint64_t now_ms, const Deliver &deliver)
 			locked_ = true;
 		}
 		last_rx_ = now_ms;
+		received_++;
 		if (!connected_)
 		{
 			connected_ = true;
