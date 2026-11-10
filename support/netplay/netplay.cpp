@@ -934,6 +934,7 @@ static void *gba_wireless_thread(void *)
 	bool linked = false;
 	const char *told = nullptr;
 	uint64_t next_frame_us = now_ms() * 1000;
+	uint64_t last_busy = 0;
 
 	while (!quit)
 	{
@@ -1049,9 +1050,10 @@ static void *gba_wireless_thread(void *)
 		}
 		if (now_us >= next_frame_us) next_frame_us = now_us;   // after a stall: no burst
 
-		// the game waits for every answer: poll often (one command per poll)
-		mbx.poll((uint32_t)now, rfu);
-		usleep(100);
+		// the game waits for every answer: poll often while it talks to the
+		// adapter (commands come in bursts), else once a millisecond (CPU)
+		if (mbx.poll((uint32_t)now, rfu)) last_busy = now;
+		usleep(now - last_busy < 50 ? 100 : 1000);
 	}
 
 	delete link;
