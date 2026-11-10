@@ -12,6 +12,7 @@ case "${NP_SYSTEM:-}" in
 	snes) sysdir=SNES; ext=sfc ;;
 	gb2p) sysdir=GB; ext=gb ;;
 	arcade) sysdir=; ext=nes ;;   # nothing from the server: the games are MRA files
+	gba) sysdir=GBA; ext=gba ;;   # wireless adapter (SPEC.md 13): each side its own game
 	*)    sysdir=; ext=nes ;;
 esac
 
@@ -51,8 +52,18 @@ hd=${h##*digest=}; jd=${j##*digest=}
 label="udp${NP_SYSTEM:+ $NP_SYSTEM}${NP_TWO:+ (two games)}${NP_OSD:+ (OSD mode${NP_OSD_STEPS:+, stepping})}${NP_SERVER_BIN:+ (server${NP_MENU:+, room from the menu}${NP_INCORE:+, Join room in the core}${NP_DECOY:+, two rooms}${NP_AUTOJOIN:+, Join same game}${NP_DIRECT:+, direct=$NP_DIRECT}${NP_SAV:+, .sav})}"
 ok=0
 [ $hr -eq 0 ] && [ $jr -eq 0 ] && [ -n "$hd" ] && [ "$hd" = "$jd" ] && ok=1
+# GBA wireless adapter: both linked (and through the server: with the other's name)
+if [ $ok -eq 1 ] && [ "${NP_SYSTEM:-}" = gba ]; then
+	for side in host join; do
+		grep -q "wireless adapter linked" "$tmp/$side.log" || { echo "$side: not linked"; ok=0; }
+	done
+	if [ -n "${NP_SERVER_BIN:-}" ]; then
+		grep -q "linked with Joinor" "$tmp/host.log" || { echo "host: name of join missing"; ok=0; }
+		grep -q "linked with Par..Host" "$tmp/join.log" || { echo "join: name of host missing"; ok=0; }
+	fi
+fi
 # through a server: the path the session took, and the names
-if [ $ok -eq 1 ] && [ -n "${NP_SERVER_BIN:-}" ]; then
+if [ $ok -eq 1 ] && [ -n "${NP_SERVER_BIN:-}" ] && [ "${NP_SYSTEM:-}" != gba ]; then
 	for side in host join; do
 		if [ "${NP_DIRECT:-yes}" = no ]; then
 			grep -q "playing with .*through the server" "$tmp/$side.log" || { echo "$side: not through the server"; ok=0; }

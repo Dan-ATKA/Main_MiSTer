@@ -2227,7 +2227,7 @@ static void begin_session(const char *name_in, unsigned char index, char opensav
 	}
 	else if (!md5_file(name, li.rom_md5, hdr, sizeof(hdr))) return;
 	if (core_sys != SYS_GB2P) memcpy(li.rom2_md5, li.rom_md5, 16);
-	if (cfg.server[0] && core_sys != SYS_ARCADE)    // arcade games never come from the server
+	if (cfg.server[0] && core_sys != SYS_ARCADE && core_sys != SYS_GBA)    // arcade games never come from the server; GBA: each its own game
 	{
 		std::lock_guard<std::mutex> g(cat_mtx);
 		if (!catalog.empty() && (!catalog.count(md5_hex(li.rom_md5)) || !catalog.count(md5_hex(li.rom2_md5))))
