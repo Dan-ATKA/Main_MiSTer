@@ -35,6 +35,7 @@ public:
 	uint32_t sent() const { return sent_; }
 	uint32_t received() const { return received_; }
 	uint32_t foreign() const { return foreign_; }
+	uint32_t rtt_ms() const { return rtt_ ? (rtt_ + 4) / 8 : 0; }   // round trip, smoothed (0: none yet)
 
 private:
 	enum : uint8_t { T_HELLO = 0, T_DATA = 1, T_ACK = 2 };
@@ -42,7 +43,7 @@ private:
 	static const size_t HDR = 11;              // "NPW1" type seq16 ack16 len16
 	static const uint16_t WINDOW = 256;        // out-of-order packets kept
 
-	struct Out { uint16_t seq; uint64_t sent; std::vector<uint8_t> data; };
+	struct Out { uint16_t seq; uint64_t sent, first; bool resent; std::vector<uint8_t> data; };
 
 	netplay::Transport *t_;
 	bool host_, connected_ = false, locked_ = false;
@@ -54,6 +55,7 @@ private:
 	uint64_t last_hello_ = 0, last_ack_ = 0, last_rx_ = 0, now_ = 0;
 	bool ack_due_ = false;
 	uint32_t resent_ = 0, sent_ = 0, received_ = 0, foreign_ = 0;
+	uint32_t rtt_ = 0;                         // 8 x smoothed round trip in ms
 
 	void put(uint8_t type, uint16_t seq, const uint8_t *data, size_t len);
 	void on_ack(uint16_t ack);

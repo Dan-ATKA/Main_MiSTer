@@ -1055,8 +1055,8 @@ static void *gba_wireless_thread(void *)
 			{
 				last_stats = now;
 				char text[160];
-				snprintf(text, sizeof(text), "wireless: sent %u received %u resent %u unacked %u foreign %u %s%s",
-				         link->sent(), link->received(), link->resent(), (unsigned)link->unacked(), link->foreign(),
+				snprintf(text, sizeof(text), "wireless: rtt %u ms, sent %u received %u resent %u unacked %u foreign %u %s%s",
+				         link->rtt_ms(), link->sent(), link->received(), link->resent(), (unsigned)link->unacked(), link->foreign(),
 				         udp->via_server() ? (udp->direct() ? "direct" : "via server") : "peer=",
 				         link->connected() ? "" : " (not linked)");
 				log_line(text);

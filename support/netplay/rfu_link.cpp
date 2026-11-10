@@ -35,15 +35,25 @@ void RfuLink::send(const uint8_t *buf, size_t len)
 {
 	if (len > MAX_PAYLOAD) return;
 	if (out_.size() >= MAX_OUT) out_.pop_front();   // 1024 unacked: the peer is gone
-	Out o { next_seq_++, now_, std::vector<uint8_t>(buf, buf + len) };
+	Out o { next_seq_++, now_, now_, false, std::vector<uint8_t>(buf, buf + len) };
 	if (connected_) put(T_DATA, o.seq, o.data.data(), o.data.size());
-	else o.sent = 0;                                  // sent once the peer answers
+	else o.sent = o.first = 0;                        // sent once the peer answers
 	out_.push_back(o);
 }
 
 void RfuLink::on_ack(uint16_t ack)
 {
-	while (!out_.empty() && diff(out_.front().seq, ack) <= 0) out_.pop_front();
+	while (!out_.empty() && diff(out_.front().seq, ack) <= 0)
+	{
+		// round trip from packets acked on their first sending only
+		const Out &o = out_.front();
+		if (!o.resent && o.first)
+		{
+			uint32_t r = (uint32_t)(now_ - o.first);
+			rtt_ = rtt_ ? rtt_ - (rtt_ + 4) / 8 + r : r * 8;
+		}
+		out_.pop_front();
+	}
 }
 
 void RfuLink::tick(uint64_t now_ms, const Deliver &deliver)
@@ -116,10 +126,13 @@ void RfuLink::tick(uint64_t now_ms, const Deliver &deliver)
 		return;
 	}
 
+	// the other side silent for 10 s: resend once a second, not every 100 ms
+	uint64_t resend = lost(now_ms) ? 1000 : RESEND_MS;
 	for (Out &o : out_)
-		if (!o.sent || now_ms - o.sent >= RESEND_MS)
+		if (!o.sent || now_ms - o.sent >= resend)
 		{
-			if (o.sent) resent_++;
+			if (o.sent) { resent_++; o.resent = true; }
+			if (!o.first) o.first = now_ms;
 			o.sent = now_ms;
 			put(T_DATA, o.seq, o.data.data(), o.data.size());
 		}

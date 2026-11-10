@@ -89,9 +89,17 @@ int main()
 	for (int i = 0; i < 3000; i++) { net.now++; host.tick(net.now, deliver0); join.tick(net.now, deliver1); }
 	CHECK(host.unacked() == 0 && join.unacked() == 0, "everything acked (%zu, %zu)", host.unacked(), join.unacked());
 	CHECK(!host.lost(net.now) && !join.lost(net.now), "keepalive holds the link");
+	CHECK(host.rtt_ms() >= 10 && host.rtt_ms() <= 200, "round trip measured (%u ms; the net delays 5..85 each way)", host.rtt_ms());
 	net.loss = 100;
 	for (int i = 0; i < 11000; i++) { net.now++; host.tick(net.now, deliver0); }
 	CHECK(host.lost(net.now), "silence for 10 s: lost");
+	{
+		uint8_t b[4] = {1, 2, 3, 4};
+		for (int i = 0; i < 50; i++) host.send(b, 4);
+		uint32_t before = host.sent();
+		for (int i = 0; i < 3000; i++) { net.now++; host.tick(net.now, deliver0); }
+		CHECK(host.sent() - before < 50 * 4 + 10, "lost: resends once a second, not every 100 ms (%u)", host.sent() - before);
+	}
 
 	// a lockstep peer (netplay HELLO) and a different version are named
 	{
