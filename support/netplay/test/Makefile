@@ -8,8 +8,9 @@ ENGINE   := ../netplay_proto.cpp ../netplay_session.cpp
 HDRS     := ../netplay_proto.h ../netplay_session.h fake_fpga.h
 
 .PHONY: test clean
-test: test_netplay udp_harness
+test: test_netplay test_rfu udp_harness
 	./test_netplay
+	./test_rfu
 	./run_udp_test.sh
 	NP_OSD=1 ./run_udp_test.sh
 	NP_SYSTEM=snes ./run_udp_test.sh
@@ -44,6 +45,10 @@ test: test_netplay udp_harness
 test_netplay: $(ENGINE) test_netplay.cpp $(HDRS)
 	$(CXX) $(CXXFLAGS) -o $@ $(ENGINE) test_netplay.cpp
 
+# T3w: the emulated GBA Wireless Adapter (SPEC.md 13.6)
+test_rfu: test_rfu.cpp ../rfu.cpp ../rfu.h
+	$(CXX) $(CXXFLAGS) -o $@ test_rfu.cpp ../rfu.cpp
+
 # The real netplay.cpp, with MiSTer functions stubbed in udp_harness.cpp.
 md5.o: $(ROOT)/lib/md5/md5.c
 	$(CC) -O1 -g -fsanitize=address,undefined -c -o $@ $<
@@ -53,4 +58,4 @@ udp_harness: $(ENGINE) ../netplay.cpp ../netplay.h udp_harness.cpp $(HDRS) md5.o
 	  -o $@ $(ENGINE) ../netplay.cpp udp_harness.cpp md5.o -lpthread
 
 clean:
-	rm -f test_netplay udp_harness md5.o
+	rm -f test_netplay test_rfu udp_harness md5.o
