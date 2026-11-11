@@ -57,7 +57,7 @@ int End::recv(uint8_t *b, size_t cap)
 int main()
 {
 	Net net;
-	RfuLink host(&net.e[0], true), join(&net.e[1], false);
+	RfuLink host(&net.e[0], true, 0x1111), join(&net.e[1], false, 0x2222);
 	std::vector<uint32_t> got[2];
 	auto deliver0 = [&](const uint8_t *b, size_t n) { uint32_t v; if (n >= 4) { memcpy(&v, b, 4); got[0].push_back(v); } };
 	auto deliver1 = [&](const uint8_t *b, size_t n) { uint32_t v; if (n >= 4) { memcpy(&v, b, 4); got[1].push_back(v); } };
@@ -101,17 +101,86 @@ int main()
 		CHECK(host.sent() - before < 50 * 4 + 10, "lost: resends once a second, not every 100 ms (%u)", host.sent() - before);
 	}
 
+	// the other side loads its game again: a new link (new session id) while
+	// this one still has unacked packets. Both start over, nothing of the old
+	// link is delivered, and data flows again (2026-11-11: it deadlocked).
+	{
+		Net n4;
+		n4.loss = 10; n4.dup = 5; n4.maxdelay = 40;
+		RfuLink h(&n4.e[0], true, 0xAAAA);
+		std::vector<uint32_t> gh, gj;
+		auto dh = [&](const uint8_t *b, size_t n) { uint32_t v; if (n >= 4) { memcpy(&v, b, 4); gh.push_back(v); } };
+		auto dj = [&](const uint8_t *b, size_t n) { uint32_t v; if (n >= 4) { memcpy(&v, b, 4); gj.push_back(v); } };
+		{
+			RfuLink j(&n4.e[1], false, 0xBBBB);
+			for (int i = 0; i < 3000; i++)
+			{
+				n4.now++;
+				if (h.connected() && i % 2 == 0) { uint32_t v = 7000000 + i; h.send((const uint8_t *)&v, 4); }
+				if (j.connected() && i % 2 == 1) { uint32_t v = 8000000 + i; j.send((const uint8_t *)&v, 4); }
+				h.tick(n4.now, dh);
+				j.tick(n4.now, dj);
+			}
+			CHECK(gj.size() > 500 && gh.size() > 500, "first link carries data (%zu, %zu)", gh.size(), gj.size());
+			for (uint32_t k = 0; k < 40; k++) { uint32_t v = 7500000 + k; h.send((const uint8_t *)&v, 4); }   // never acked by j
+		}
+		gh.clear(); gj.clear();
+		RfuLink j2(&n4.e[1], false, 0xCCCC);
+		const uint32_t M = 500;
+		uint32_t s0 = 0, s1 = 0;
+		for (int i = 0; i < 60000 && (gh.size() < M || gj.size() < M); i++)
+		{
+			n4.now++;
+			if (h.connected() && j2.connected() && h.restarts() && s0 < M && i % 2 == 0) { uint32_t v = 9000000 + s0++; h.send((const uint8_t *)&v, 4); }
+			if (j2.connected() && s1 < M && i % 2 == 1) { uint32_t v = 6000000 + s1++; j2.send((const uint8_t *)&v, 4); }
+			h.tick(n4.now, dh);
+			j2.tick(n4.now, dj);
+		}
+		CHECK(h.restarts() == 1, "the host saw the restart once (%u)", h.restarts());
+		bool ok0 = gj.size() == M, ok1 = gh.size() == M;
+		for (size_t i = 0; ok0 && i < gj.size(); i++) if (gj[i] != 9000000 + i) ok0 = false;
+		for (size_t i = 0; ok1 && i < gh.size(); i++) if (gh[i] != 6000000 + i) ok1 = false;
+		CHECK(ok0, "new join: only the new link's packets, in order (%zu)", gj.size());
+		CHECK(ok1, "host: the new join's packets, in order (%zu)", gh.size());
+		for (int i = 0; i < 2000; i++) { n4.now++; h.tick(n4.now, dh); j2.tick(n4.now, dj); }
+		CHECK(h.unacked() == 0 && j2.unacked() == 0, "everything acked after the restart (%zu, %zu)", h.unacked(), j2.unacked());
+	}
+
+	// a peer that answers but never acks (a broken link): resends slow down
+	{
+		Net n5;
+		n5.loss = 0; n5.dup = 0; n5.maxdelay = 5;
+		RfuLink a(&n5.e[0], true, 0x5555), b(&n5.e[1], false, 0x6666);
+		auto none = [](const uint8_t *, size_t) {};
+		for (int i = 0; i < 200; i++) { n5.now++; a.tick(n5.now, none); b.tick(n5.now, none); }
+		CHECK(a.connected() && b.connected(), "connected");
+		uint8_t p[4] = {1, 2, 3, 4};
+		for (int i = 0; i < 50; i++) a.send(p, 4);
+		// b drops everything of a's (as if all of it got lost), but keeps the link alive
+		uint32_t before = 0;
+		for (int i = 0; i < 13000; i++)
+		{
+			n5.now++;
+			a.tick(n5.now, none);
+			n5.q[1].clear();
+			if (i % 500 == 0) b.tick(n5.now, none);
+			if (i == 3000) before = a.sent();
+		}
+		CHECK(!a.lost(n5.now), "the peer is alive");
+		CHECK(a.sent() - before < 50 * 12 + 50, "stalled: resends once a second (%u)", a.sent() - before);
+	}
+
 	// a lockstep peer (netplay HELLO) and a different version are named
 	{
 		Net n2;
 		n2.loss = 0; n2.dup = 0;
-		RfuLink a(&n2.e[0], true);
+		RfuLink a(&n2.e[0], true, 0x3333);
 		const uint8_t lockstep[] = { 'N', 'P', 'L', 'Y', 1, 2, 3, 4, 5, 6, 7, 8 };
 		n2.e[1].send(lockstep, sizeof(lockstep));
 		for (int i = 0; i < 200; i++) { n2.now++; a.tick(n2.now, deliver0); }
 		CHECK(a.refusal() && strstr(a.refusal(), "not using the wireless adapter"), "lockstep peer named");
 		CHECK(!a.connected(), "not connected to it");
-		const uint8_t v9[] = { 'N', 'P', 'W', '1', 0, 0, 0, 0, 0, 0, 1, 9 };
+		const uint8_t v9[] = { 'N', 'P', 'W', '1', 0, 0, 0, 0, 0, 0, 1, 9 };   // version 1's HELLO layout
 		n2.e[1].send(v9, sizeof(v9));
 		for (int i = 0; i < 200; i++) { n2.now++; a.tick(n2.now, deliver0); }
 		CHECK(a.refusal() && strstr(a.refusal(), "version"), "other version named");
@@ -121,7 +190,7 @@ int main()
 	{
 		Net n3;
 		n3.loss = 0; n3.dup = 0;
-		RfuLink a(&n3.e[0], false);
+		RfuLink a(&n3.e[0], false, 0x4444);
 		size_t delivered = 0;
 		auto count = [&](const uint8_t *, size_t n) { delivered++; if (n > RfuLink::MAX_PAYLOAD) delivered += 1000000; };
 		for (int i = 0; i < 20000; i++)
@@ -130,6 +199,8 @@ int main()
 			for (auto &c : pkt) c = (uint8_t)rnd();
 			memcpy(pkt, "NPW1", 4);
 			pkt[4] = i % 4;
+			if (i % 3) pkt[11] = 2;                  // the right version: parsed further
+			if (i % 5 == 0) memset(pkt + 12, 0, 8);  // no session ids
 			size_t len = rnd() % sizeof(pkt);
 			n3.e[1].send(pkt, len);
 			n3.now++;

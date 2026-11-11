@@ -20,7 +20,9 @@ public:
 	static const size_t MAX_PAYLOAD = 128;     // gpSP's largest RFU1 packet is 104 bytes
 	using Deliver = std::function<void(const uint8_t *buf, size_t len)>;
 
-	RfuLink(netplay::Transport *t, bool host) : t_(t), host_(host) {}
+	// sid: this link's random session id (0 is not allowed). A new game on
+	// either side is a new link with a new id; packets of an old one are ignored.
+	RfuLink(netplay::Transport *t, bool host, uint32_t sid) : t_(t), host_(host), sid_(sid ? sid : 1) {}
 
 	void send(const uint8_t *buf, size_t len);         // reliable, in order
 	void tick(uint64_t now_ms, const Deliver &deliver);  // receive, resend, keep alive
@@ -28,6 +30,7 @@ public:
 	bool connected() const { return connected_; }
 	bool lost(uint64_t now_ms) const { return connected_ && now_ms - last_rx_ > 10000; }
 	const char *refusal() const { return refusal_; }  // the other side is not a wireless adapter
+	uint32_t restarts() const { return restarts_; }    // the other side came back with a new link
 
 	// observation (tests)
 	size_t unacked() const { return out_.size(); }
@@ -39,14 +42,16 @@ public:
 
 private:
 	enum : uint8_t { T_HELLO = 0, T_DATA = 1, T_ACK = 2 };
-	static const uint8_t VERSION = 1;
-	static const size_t HDR = 11;              // "NPW1" type seq16 ack16 len16
+	static const uint8_t VERSION = 2;
+	static const size_t HDR = 20;              // "NPW1" type seq16 ack16 len16 version from32 to32
 	static const uint16_t WINDOW = 256;        // out-of-order packets kept
 
 	struct Out { uint16_t seq; uint64_t sent, first; bool resent; std::vector<uint8_t> data; };
 
 	netplay::Transport *t_;
 	bool host_, connected_ = false, locked_ = false;
+	uint32_t sid_, peer_sid_ = 0;              // ours, theirs (0: none yet)
+	uint32_t restarts_ = 0;
 	const char *refusal_ = nullptr;
 	uint16_t next_seq_ = 1;                    // ours
 	uint16_t expect_ = 1;                      // theirs, next in order
@@ -59,6 +64,7 @@ private:
 
 	void put(uint8_t type, uint16_t seq, const uint8_t *data, size_t len);
 	void on_ack(uint16_t ack);
+	void restart();
 };
 
 #endif

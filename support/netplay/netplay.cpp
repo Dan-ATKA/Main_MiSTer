@@ -712,14 +712,19 @@ static void post_message(const char *m)
 static void lobby_host(const std::string &room);
 static void lobby_unpin(uint32_t seq);
 
-// 8 random hex digits: a room id
-static void random_id(char *out, size_t cap)
+static uint32_t random32()
 {
 	uint32_t v = 0;
 	int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
 	if (fd < 0 || read(fd, &v, sizeof(v)) != (ssize_t)sizeof(v)) v = (uint32_t)(now_ms() * 2654435761u) ^ (uint32_t)getpid();
 	if (fd >= 0) close(fd);
-	snprintf(out, cap, "%08x", v);
+	return v;
+}
+
+// 8 random hex digits: a room id
+static void random_id(char *out, size_t cap)
+{
+	snprintf(out, cap, "%08x", random32());
 }
 
 // The game's name for the lobby: the file name without folder and extension.
@@ -944,6 +949,7 @@ static void *gba_wireless_thread(void *)
 	uint64_t next_frame_us = now_ms() * 1000;
 	uint64_t last_busy = 0, last_stats = 0;
 	bool lost_told = false;
+	uint32_t restarts = 0;
 
 	while (!quit)
 	{
@@ -1010,7 +1016,8 @@ static void *gba_wireless_thread(void *)
 			}
 			if (ok)
 			{
-				link = new RfuLink(udp, mode == M_HOST);
+				link = new RfuLink(udp, mode == M_HOST, random32());
+				restarts = 0;
 				post_message(mode == M_HOST ? "Netplay: waiting for player 2 (wireless adapter)" : "Netplay: connecting (wireless adapter)");
 			}
 			else
@@ -1037,6 +1044,11 @@ static void *gba_wireless_thread(void *)
 					         udp->direct() ? "direct" : "through the server");
 				else snprintf(text, sizeof(text), "Netplay: wireless adapter linked");
 				post_message(text);
+			}
+			if (link->restarts() != restarts)
+			{
+				restarts = link->restarts();
+				post_message("Netplay: the other player loaded the game again");
 			}
 			if (link->refusal() && link->refusal() != told)
 			{

@@ -3,16 +3,18 @@
 #include "rfu_link.h"
 #include <string.h>
 
-const uint8_t RfuLink::VERSION;   // its address is sent (C++14 needs the definition)
 
 namespace {
 const uint8_t MAGIC[4] = { 'N', 'P', 'W', '1' };
 const uint64_t RESEND_MS = 100, HELLO_MS = 500, KEEPALIVE_MS = 1000;
+const uint64_t STALL_MS = 3000;                 // the oldest packet unacked this long: resend slowly
 const size_t MAX_OUT = 1024;                   // unacked packets kept (more: the link is dead anyway)
 
 int16_t diff(uint16_t a, uint16_t b) { return (int16_t)(uint16_t)(a - b); }
 void put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
 uint16_t get16(const uint8_t *p) { return (uint16_t)(p[0] << 8 | p[1]); }
+void put32(uint8_t *p, uint32_t v) { put16(p, (uint16_t)(v >> 16)); put16(p + 2, (uint16_t)v); }
+uint32_t get32(const uint8_t *p) { return (uint32_t)get16(p) << 16 | get16(p + 2); }
 }
 
 void RfuLink::put(uint8_t type, uint16_t seq, const uint8_t *data, size_t len)
@@ -24,6 +26,9 @@ void RfuLink::put(uint8_t type, uint16_t seq, const uint8_t *data, size_t len)
 	put16(pkt + 5, seq);
 	put16(pkt + 7, (uint16_t)(expect_ - 1));   // everything before expect_ has arrived
 	put16(pkt + 9, (uint16_t)len);
+	pkt[11] = VERSION;
+	put32(pkt + 12, sid_);
+	put32(pkt + 16, peer_sid_);
 	if (len) memcpy(pkt + HDR, data, len);
 	t_->send(pkt, HDR + len);
 	sent_++;
@@ -56,6 +61,17 @@ void RfuLink::on_ack(uint16_t ack)
 	}
 }
 
+// the other side is a new link (its game was loaded again): both start over
+void RfuLink::restart()
+{
+	expect_ = 1;
+	next_seq_ = 1;
+	early_.clear();
+	out_.clear();
+	ack_due_ = false;
+	restarts_++;
+}
+
 void RfuLink::tick(uint64_t now_ms, const Deliver &deliver)
 {
 	now_ = now_ms;
@@ -63,19 +79,39 @@ void RfuLink::tick(uint64_t now_ms, const Deliver &deliver)
 	int n;
 	while ((n = t_->recv(buf, sizeof(buf))) >= 0)
 	{
-		if ((size_t)n < HDR || memcmp(buf, MAGIC, 4))
+		if (n < 4 || memcmp(buf, MAGIC, 4))
 		{
 			foreign_++;
 			// something else talks to us: a lockstep core, or junk
 			if (n >= 4 && !connected_) refusal_ = "Netplay: the other player is not using the wireless adapter";
 			continue;
 		}
+		if ((size_t)n < HDR || buf[11] != VERSION)
+		{
+			foreign_++;
+			refusal_ = "Netplay: different netplay version";
+			continue;
+		}
 		uint8_t type = buf[4];
 		uint16_t seq = get16(buf + 5), ack = get16(buf + 7), len = get16(buf + 9);
-		if (len > MAX_PAYLOAD || HDR + len > (size_t)n || type > T_ACK) continue;
-		if (type == T_HELLO && (len < 1 || buf[HDR] != VERSION))
+		uint32_t from = get32(buf + 12), to = get32(buf + 16);
+		if (len > MAX_PAYLOAD || HDR + len > (size_t)n || type > T_ACK || !from) continue;
+		if (type == T_HELLO)
 		{
-			refusal_ = "Netplay: different netplay version";
+			if (from != peer_sid_)
+			{
+				if (peer_sid_) restart();   // the other side started over
+				peer_sid_ = from;
+			}
+		}
+		else if (!peer_sid_ || from != peer_sid_ || to != sid_)
+		{
+			// a packet of an old link (either side's): ignored; say who we are
+			if (now_ms - last_hello_ >= 100)
+			{
+				last_hello_ = now_ms;
+				put(T_HELLO, 0, nullptr, 0);
+			}
 			continue;
 		}
 		if (host_ && !locked_)
@@ -89,10 +125,11 @@ void RfuLink::tick(uint64_t now_ms, const Deliver &deliver)
 		{
 			connected_ = true;
 			refusal_ = nullptr;
-			put(T_HELLO, 0, &VERSION, 1);   // so the other side connects too
+			put(T_HELLO, 0, nullptr, 0);   // so the other side connects too
 			for (Out &o : out_) o.sent = 0;
 		}
-		else if (type == T_HELLO) put(T_HELLO, 0, &VERSION, 1);   // it has not heard us yet
+		else if (type == T_HELLO && to != sid_) put(T_HELLO, 0, nullptr, 0);   // it has not heard us yet
+		if (type == T_HELLO) continue;   // its ack belongs to whatever link it knew before
 		on_ack(ack);
 		if (type != T_DATA) continue;
 
@@ -121,13 +158,15 @@ void RfuLink::tick(uint64_t now_ms, const Deliver &deliver)
 		if (!last_hello_ || now_ms - last_hello_ >= HELLO_MS)
 		{
 			last_hello_ = now_ms;
-			put(T_HELLO, 0, &VERSION, 1);
+			put(T_HELLO, 0, nullptr, 0);
 		}
 		return;
 	}
 
-	// the other side silent for 10 s: resend once a second, not every 100 ms
-	uint64_t resend = lost(now_ms) ? 1000 : RESEND_MS;
+	// the other side silent for 10 s, or the oldest packet never acked: resend
+	// once a second, not every 100 ms
+	bool stalled = !out_.empty() && out_.front().first && now_ms - out_.front().first >= STALL_MS;
+	uint64_t resend = lost(now_ms) || stalled ? 1000 : RESEND_MS;
 	for (Out &o : out_)
 		if (!o.sent || now_ms - o.sent >= resend)
 		{
