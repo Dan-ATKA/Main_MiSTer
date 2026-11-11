@@ -8,6 +8,7 @@
 
 #include <stdint.h>
 #include "rfu.h"
+#include <functional>
 
 class RfuMailbox
 {
@@ -21,6 +22,10 @@ public:
 	bool poll(uint32_t now_ms, Rfu &rfu);
 
 	uint32_t commands() const { return commands_; }  // observation (tests)
+
+	// optional: every command ('C', its words, the answer; n < 0 an error) and
+	// every event ('E', no command words) for a trace file
+	std::function<void(char kind, uint8_t cmd, const uint32_t *in, int len, const uint32_t *out, int n)> trace;
 
 private:
 	volatile uint64_t *mb_;

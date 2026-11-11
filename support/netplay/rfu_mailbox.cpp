@@ -28,6 +28,7 @@ bool RfuMailbox::poll(uint32_t now_ms, Rfu &rfu)
 		{
 			resets_ = resets;
 			rfu.reset();
+			if (trace) trace('R', 0, nullptr, 0, nullptr, 0);
 			waiting_ = false;
 			did = true;
 		}
@@ -50,6 +51,7 @@ bool RfuMailbox::poll(uint32_t now_ms, Rfu &rfu)
 			for (int i = 0; i < len; i++) in[i] = (uint32_t)rd(OFF_CDATA + 8 * i);
 			int n = rfu.command(cmd, in, len, out);
 			commands_++;
+			if (trace) trace('C', cmd, in, len, out, n);
 			uint32_t hdr;
 			if (n < 0)
 			{
@@ -81,6 +83,7 @@ bool RfuMailbox::poll(uint32_t now_ms, Rfu &rfu)
 		if (n > 0)
 		{
 			if (n > MAX_EVT_WORDS) n = MAX_EVT_WORDS;
+			if (trace) trace('E', 0, nullptr, 0, ev, n);
 			for (int i = 0; i < n; i++) wr(OFF_EDATA + 8 * i, ev[i]);
 			eseq_++;
 			if (!eseq_) eseq_ = 1;

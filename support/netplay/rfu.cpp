@@ -281,8 +281,11 @@ int Rfu::command(uint8_t cmd, const uint32_t *data, int len, uint32_t *out)
 		{
 			int words = len - 1;
 			if (words > 23) words = 23;
+			// a header may count more bytes than the words that follow (Pokemon's
+			// parent sends header 1 and no word): send that many bytes, as the
+			// adapter (and gpSP) do, the missing ones zero
+			memset(tx_.buf, 0, sizeof(tx_.buf));
 			memcpy(tx_.buf, &buf_[1], words * sizeof(uint32_t));
-			if (tx_.blen > words * 4) tx_.blen = (uint8_t)(words * 4);   // never more than the game gave
 		}
 		/* fallthrough */
 	case CMD_RTX_WAIT:
