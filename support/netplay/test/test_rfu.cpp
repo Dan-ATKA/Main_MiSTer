@@ -94,12 +94,30 @@ int main()
 	n = B.wait_poll(5600, out);
 	CHECK(n == 2 && out[0] == 0x99660027, "timeout event %x", out[0]);
 
-	// --- host waits after SendDataWait with no answer: missed clients ---
+	// --- host waits after SendDataWait: the client acked, so "sent" at once ---
+	cmd(A, 0x17, {0x003C0420});   // Pokemon's Setup: 4 transmissions, 32 frames
 	cmd(A, 0x25, {1, 1});
 	A.begin_wait(9000);
-	n = A.wait_poll(9100, out);
-	CHECK(n == 3 && out[0] == 0x99660128 && out[1] == 0x0F0F, "host rtx event %x %x", out[0], out[1]);
+	n = A.wait_poll(9001, out);
+	CHECK(n == 2 && out[0] == 0x99660028, "host: every client acked (%d %x)", n, out[0]);
 	cmd(B, 0x26);   // the client takes the host's packet
+
+	// --- the ack is late (internet): no miss before 250 ms, never "inactive" ---
+	A.command(0x25, std::vector<uint32_t>{1, 2}.data(), 2, out);   // not delivered yet
+	A.begin_wait(10000);
+	CHECK(A.wait_poll(10020, out) == 0, "no miss after 20 ms (the adapter's own rtx time)");
+	CHECK(A.wait_poll(10200, out) == 0, "no miss after 200 ms");
+	n = A.wait_poll(10260, out);
+	CHECK(n == 3 && out[0] == 0x99660128 && out[1] == 0, "host miss event %x %x (no client got it, none inactive)", out[0], out[1]);
+	deliver();
+	cmd(B, 0x26);
+	A.command(0x25, std::vector<uint32_t>{1, 3}.data(), 2, out);
+	A.begin_wait(11000);
+	CHECK(A.wait_poll(11030, out) == 0, "waiting for the ack");
+	deliver();   // the ack arrives 30 ms later
+	n = A.wait_poll(11031, out);
+	CHECK(n == 2 && out[0] == 0x99660028, "late ack: sent (%d %x)", n, out[0]);
+	cmd(B, 0x26);
 
 	// --- disconnect: the host drops client 0, the waiting client hears it ---
 	CHECK(cmd(A, 0x30, {1}) == 0, "DisconnectClient");

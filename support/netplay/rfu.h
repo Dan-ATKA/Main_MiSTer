@@ -60,7 +60,7 @@ private:
 	struct { uint32_t buf[23]; uint8_t blen; } tx_ {};
 
 	struct Pkt { uint32_t len; uint8_t data[16]; };
-	struct Client { int peer; uint16_t devid, ttl; Pkt pkts[4]; };
+	struct Client { int peer; uint16_t devid, ttl; bool unacked; Pkt pkts[4]; };   // unacked: the last host data
 	struct { uint16_t devid; uint8_t tx_ttl; uint32_t bdata[6]; Client clients[4]; } host_ {};
 
 	struct HPkt { uint16_t len; uint8_t data[128]; };
