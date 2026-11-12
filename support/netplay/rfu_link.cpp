@@ -8,6 +8,11 @@ namespace {
 const uint8_t MAGIC[4] = { 'N', 'P', 'W', '1' };
 const uint64_t RESEND_MS = 100, HELLO_MS = 500, KEEPALIVE_MS = 1000;
 const uint64_t STALL_MS = 3000;                 // the oldest packet unacked this long: resend slowly
+// The oldest unacked packet is resent after about one and a half round trips:
+// the other side keeps what came after it, so that one resend fills the gap.
+// Waiting 100 ms stalls the game's data long enough for homebrew to give up
+// (gba-link-connection: 10 frames). The rest are resent after RESEND_MS.
+const uint64_t FRONT_MIN_MS = 30;
 const size_t MAX_OUT = 1024;                   // unacked packets kept (more: the link is dead anyway)
 
 int16_t diff(uint16_t a, uint16_t b) { return (int16_t)(uint16_t)(a - b); }
@@ -167,8 +172,16 @@ void RfuLink::tick(uint64_t now_ms, const Deliver &deliver)
 	// once a second, not every 100 ms
 	bool stalled = !out_.empty() && out_.front().first && now_ms - out_.front().first >= STALL_MS;
 	uint64_t resend = lost(now_ms) || stalled ? 1000 : RESEND_MS;
+	uint64_t front = resend;
+	if (resend == RESEND_MS && rtt_)
+	{
+		uint64_t r = rtt_ms();
+		front = r + r / 2 + 10;
+		if (front < FRONT_MIN_MS) front = FRONT_MIN_MS;
+		if (front > RESEND_MS) front = RESEND_MS;
+	}
 	for (Out &o : out_)
-		if (!o.sent || now_ms - o.sent >= resend)
+		if (!o.sent || now_ms - o.sent >= (&o == &out_.front() ? front : resend))
 		{
 			if (o.sent) { resent_++; o.resent = true; }
 			if (!o.first) o.first = now_ms;

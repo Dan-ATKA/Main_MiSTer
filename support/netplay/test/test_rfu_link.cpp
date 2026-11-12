@@ -30,11 +30,13 @@ struct Net
 	std::vector<Pkt> q[2];            // to end 0, to end 1
 	uint64_t now = 0;
 	int loss = 20, dup = 10, maxdelay = 80;
+	int drop[2] = { 0, 0 };           // drop the next n packets sent by end 0 / 1
 	Net() { e[0].net = e[1].net = this; e[0].me = 0; e[1].me = 1; }
 };
 void End::send(const uint8_t *b, size_t n)
 {
 	int to = 1 - me;
+	if (net->drop[me] > 0) { net->drop[me]--; return; }
 	if ((int)(rnd() % 100) < net->loss) return;
 	int copies = (int)(rnd() % 100) < net->dup ? 2 : 1;
 	for (int i = 0; i < copies; i++)
@@ -144,6 +146,36 @@ int main()
 		CHECK(ok1, "host: the new join's packets, in order (%zu)", gh.size());
 		for (int i = 0; i < 2000; i++) { n4.now++; h.tick(n4.now, dh); j2.tick(n4.now, dj); }
 		CHECK(h.unacked() == 0 && j2.unacked() == 0, "everything acked after the restart (%zu, %zu)", h.unacked(), j2.unacked());
+	}
+
+	// one lost packet in a steady stream (a game sending every 2 ms, 5 ms each
+	// way): the gap is filled after about one and a half round trips, not 100 ms
+	{
+		Net n6;
+		n6.loss = 0; n6.dup = 0; n6.maxdelay = 1;
+		RfuLink a(&n6.e[0], true, 0x7777), b(&n6.e[1], false, 0x8888);
+		uint64_t last = 0, gap = 0;
+		uint32_t got = 0;
+		auto none = [](const uint8_t *, size_t) {};
+		auto onb = [&](const uint8_t *, size_t) { if (last && n6.now - last > gap) gap = n6.now - last; last = n6.now; got++; };
+		for (int i = 0; i < 200; i++) { n6.now++; a.tick(n6.now, none); b.tick(n6.now, onb); }
+		uint8_t p[8] = {0};
+		for (int i = 0; i < 2000; i++)
+		{
+			n6.now++;
+			if (i % 2 == 0)
+			{
+				if (i == 1000) n6.drop[0] = 1;   // this one is lost
+				a.send(p, sizeof(p));
+			}
+			a.tick(n6.now, none);
+			b.tick(n6.now, onb);
+		}
+		uint64_t worst = gap;
+		for (int i = 0; i < 200; i++) { n6.now++; a.tick(n6.now, none); b.tick(n6.now, onb); }
+		gap = worst;
+		CHECK(got == 1000, "every packet delivered (%u)", got);
+		CHECK(gap <= 50, "a lost packet stalls delivery %u ms (round trip %u ms)", (unsigned)gap, a.rtt_ms());
 	}
 
 	// a peer that answers but never acks (a broken link): resends slow down
