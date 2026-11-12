@@ -57,6 +57,7 @@ bool RfuMailbox::poll(uint32_t now_ms, Rfu &rfu)
 			for (int i = 0; i < len; i++) in[i] = (uint32_t)rd(OFF_CDATA + 8 * i);
 			int n = rfu.command(cmd, in, len, out);
 			commands_++;
+			last_cmd_ = cmd;
 			if (trace) trace('C', cmd, in, len, out, n);
 			uint32_t hdr;
 			if (n < 0)

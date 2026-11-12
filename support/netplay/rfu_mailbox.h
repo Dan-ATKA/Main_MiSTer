@@ -22,6 +22,7 @@ public:
 	bool poll(uint32_t now_ms, Rfu &rfu);
 
 	uint32_t commands() const { return commands_; }  // observation (tests)
+	uint8_t last_cmd() const { return last_cmd_; }   // the command served last
 
 	// optional: every command ('C', its words, the answer; n < 0 an error) and
 	// every event ('E', no command words) for a trace file
@@ -32,6 +33,7 @@ private:
 	uint16_t last_seq_ = 0, eseq_ = 0, resets_ = 0;
 	bool synced_ = false, waiting_ = false;
 	uint32_t commands_ = 0;
+	uint8_t last_cmd_ = 0;
 
 	uint64_t rd(uint32_t off) const { return mb_[off / 8]; }
 	void wr(uint32_t off, uint64_t v) { mb_[off / 8] = v; }
