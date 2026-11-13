@@ -355,19 +355,15 @@ static int gba_event(uint32_t *out, int ms)   // after Wait: the words the adapt
 	return 0;
 }
 
-static int run_gba(bool host)
+// One round of a game's wireless session: the host opens a room and waits for
+// a client and its data; the join searches, connects, sends and waits for the
+// host's. Each round has its own data.
+static bool gba_round(bool host, int round)
 {
-	// the core is up: magic and status (as gba_rfu.sv writes them)
-	gba_mb[0] = 0x4742415246553031ull;   // "GBARFU01"
-	gba_mb[1] = 0;
-	netplay_start();
-	gba_sleep(200);
-	// each side its own game (FireRed and LeafGreen talk): different md5s
-	make_rom(getFullPath("game.gba"), host ? 0 : 7);
-	netplay_note_file("game.gba", 1, 0);
 	uint32_t out[Rfu::MAX_WORDS], err = 0;
 	bool ok = true;
-	auto expect = [&](bool c, const char *what) { if (!c) { printf("[harness] FAIL %s\n", what); ok = false; } };
+	auto expect = [&](bool c, const char *what) { if (!c) { printf("[harness] FAIL round %d: %s\n", round, what); ok = false; } };
+	const uint32_t from_join = 0xc0ffee10 + round, from_host = 0x12345670 + round;
 
 	expect(gba_cmd(0x10, {}, out, &err) == 0, "Hello");
 	if (host)
@@ -388,12 +384,11 @@ static int run_gba(bool host)
 			if (k >= 1 && ev[0] == 0x99660028)
 			{
 				int m = gba_cmd(0x26, {}, out, &err);
-				if (m >= 2 && out[0] == 0x400 && out[1] == 0xc0ffee11) got = 1;
+				if (m >= 2 && out[0] == 0x400 && out[1] == from_join) got = 1;
 			}
 		}
-		expect(got, "the client's data c0ffee11");
-		expect(gba_cmd(0x24, {4, 0x12345678}, out, &err) == 0, "SendData to the client");
-		gba_sleep(7000);   // let it go out, and the messages show, before leaving
+		expect(got, "the client's data");
+		expect(gba_cmd(0x24, {4, from_host}, out, &err) == 0, "SendData to the client");
 	}
 	else
 	{
@@ -413,16 +408,56 @@ static int run_gba(bool host)
 			if (gba_cmd(0x20, {}, out, &err) == 1) st = out[0];
 		expect(st != 0x01000000 && (st >> 16) == 0, "connected as client 0");
 		expect(gba_cmd(0x21, {}, out, &err) == 1, "FinishConnection");
-		expect(gba_cmd(0x24, {4u << 8, 0xc0ffee11}, out, &err) == 0, "SendData to the host");
+		expect(gba_cmd(0x24, {4u << 8, from_join}, out, &err) == 0, "SendData to the host");
 		int got = 0;
 		for (uint64_t t = now_ms(); !got && now_ms() - t < 20000; gba_sleep(20))
 		{
 			int m = gba_cmd(0x26, {}, out, &err);
-			if (m >= 2 && out[0] == 4 && out[1] == 0x12345678) got = 1;
+			if (m >= 2 && out[0] == 4 && out[1] == from_host) got = 1;
 		}
-		expect(got, "the host's data 12345678");
-		gba_sleep(7000);   // the messages are shown one after the other, 1.5 s each
+		expect(got, "the host's data");
 	}
+	return ok;
+}
+
+static void gba_adapter_reset()   // an SD pulse: the game resets its adapter (gba_rfu counts it in the status word)
+{
+	static uint16_t resets = 0;
+	resets++;
+	uint32_t st = (uint32_t)resets << 16;
+	gba_mb[1] = (uint64_t)st << 32 | st;
+	gba_sleep(50);
+}
+
+static int run_gba(bool host)
+{
+	// the core is up: magic and status (as gba_rfu.sv writes them)
+	gba_mb[0] = 0x4742415246553031ull;   // "GBARFU01"
+	gba_mb[1] = 0;
+	netplay_start();
+	gba_sleep(200);
+	// each side its own game (FireRed and LeafGreen talk): different md5s
+	make_rom(getFullPath("game.gba"), host ? 0 : 7);
+	netplay_note_file("game.gba", 1, 0);
+	bool ok = gba_round(host, 1);
+
+	// NP_GBA_RELOAD=host|join: that side loads its game again after the first
+	// round, the other side's game goes back to its menu (resets its adapter),
+	// and both play a second round over the same server room
+	const char *rl = getenv("NP_GBA_RELOAD");
+	if (ok && rl)
+	{
+		bool me = !strcmp(rl, host ? "host" : "join");
+		gba_sleep(me ? 1000 : 1500);
+		if (me)
+		{
+			printf("[harness] loading the game again\n");
+			netplay_note_file("game.gba", 1, 0);
+		}
+		gba_adapter_reset();
+		ok = gba_round(host, 2);
+	}
+	gba_sleep(7000);   // let it go out, and the messages show, before leaving
 	netplay_stop();
 	printf("RESULT frames=0 stalls=0 reloads=%d dip=0 digest=%s\n", reloads, ok ? "gba-ok" : "gba-fail");
 	return ok ? 0 : 1;

@@ -1035,6 +1035,8 @@ static void *gba_wireless_thread(void *)
 	Rfu rfu([&link](int, const uint8_t *b, size_t n) { rfu_trace_pkt(link ? "tx" : "tx-nolink", b, n); if (link) link->send(b, n); },
 	        (uint32_t)(now_ms() ^ ((uint64_t)getpid() << 16)));
 	uint32_t seen_rom = 0;
+	Mode pair_mode = M_OFF;      // what udp was opened for
+	std::string pair_room;
 	bool linked = false;
 	const char *told = nullptr;
 	uint64_t next_frame_us = now_ms() * 1000;
@@ -1058,13 +1060,6 @@ static void *gba_wireless_thread(void *)
 		if (seq != seen_rom)
 		{
 			seen_rom = seq;
-			delete link; link = nullptr;
-			if (udp) udp->leave();
-			delete udp; udp = nullptr;
-			lobby_host("");
-			linked = false;
-			told = nullptr;
-
 			LocalInfo li;
 			Mode mode;
 			std::string room, path;
@@ -1075,6 +1070,27 @@ static void *gba_wireless_thread(void *)
 				room = rom_room;
 				path = rom_path;
 			}
+			linked = false;
+			lost_told = false;
+			told = nullptr;
+			// The same mode and room as before (the game loaded again): keep the
+			// place on the server and the way to the other player; only the link
+			// starts over, with a new session id, which the other side follows.
+			// A new room here would leave a join that already got this one
+			// asking for a room that is gone.
+			if (udp && link && mode == pair_mode && room == pair_room)
+			{
+				delete link;
+				link = new RfuLink(udp, mode == M_HOST, random32());
+				restarts = 0;
+				continue;   // the next round of the loop serves the mailbox
+			}
+			delete link; link = nullptr;
+			if (udp) udp->leave();
+			delete udp; udp = nullptr;
+			lobby_host("");
+			pair_mode = mode;
+			pair_room = room;
 			bool ok = mode == M_HOST || mode == M_JOIN;
 			if (mode == M_JOIN && !cfg.peer[0] && !cfg.server[0])
 			{
