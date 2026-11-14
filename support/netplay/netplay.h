@@ -15,8 +15,12 @@ void netplay_note_dip(void);                             // mra_loader: DIP swit
 const char *netplay_rooms_dir(unsigned char index);
 bool netplay_take_file(const char *name, unsigned char index);   // user_io_file_tx: true = a room was picked, nothing goes to the core
 // Neo Geo (SPEC.md 14.2), from neogeo_romset_tx: before (true = the core is being
-// loaded again for a fresh session, do not load) and after a ROM set loads
+// loaded again for a fresh session, do not load) and after a ROM set loads (with
+// the cart's configuration word); in between each piece of ROM as it goes to the
+// core (index, offset in the index, data): the program and M1 make its identity
+#include <stdint.h>
 bool netplay_neogeo_before(const char *name, int cd_en);
-void netplay_neogeo_loaded(const char *name, int cd_en);
+void netplay_neogeo_data(int index, uint32_t offset, const uint8_t *data, uint32_t len);
+void netplay_neogeo_loaded(const char *name, int cd_en, uint32_t config);
 
 #endif

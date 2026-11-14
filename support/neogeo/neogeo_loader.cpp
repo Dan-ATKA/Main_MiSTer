@@ -334,6 +334,8 @@ static uint32_t load_rom_to_mem(const char* path, const char* name, uint8_t neo_
 		{
 			memset(base, ((index>=16) && (index<64)) ? 8 : 0, partsz);
 			if (partszf) FileReadAdv(&f, base, partszf);
+			// netplay: the game's identity is its program as the core gets it
+			netplay_neogeo_data(index, addr + (size - remain), (const uint8_t *)base, partsz);
 		}
 
 		ProgressMessage("Loading", dispname, size - (remain - partsz), size);
@@ -1278,6 +1280,6 @@ int neogeo_romset_tx(char* name, int cd_en)
 
 	user_io_status_set("[0]", 0); // Release reset
 
-	netplay_neogeo_loaded(name, cd_en);
+	netplay_neogeo_loaded(name, cd_en, set_config(0, 0));
 	return 1;
 }

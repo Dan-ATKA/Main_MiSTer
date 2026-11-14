@@ -25,6 +25,7 @@ test: test_netplay test_rfu test_rfu_link udp_harness
 	NP_SYSTEM=gba ./run_udp_test.sh
 	NP_SYSTEM=neogeo ./run_udp_test.sh
 	NP_SYSTEM=neogeo NP_OSD=1 NP_NEO_RAN=1 ./run_udp_test.sh
+	NP_SYSTEM=neogeo NP_NEO_SPLIT_JOIN=1 ./run_udp_test.sh
 	NP_SYSTEM=neogeo NP_ROMSALT=5 NP_EXPECT="Different ROM set" ./run_udp_test.sh
 	NP_SYSTEM=neogeo NP_BIOSSALT=7 NP_EXPECT="Different BIOS files" ./run_udp_test.sh
 	@srv=../../../../server/build/netplay-server-linux-amd64; \
