@@ -7,6 +7,8 @@
 // Prints "RESULT frames=<n> digest=<hash of every input seen>" on success.
 // run_udp_test.sh starts a host and a join and compares the digests.
 
+#include <thread>
+#include <atomic>
 #include <stdio.h>
 #include <dirent.h>
 #include <sys/stat.h>
@@ -32,7 +34,7 @@ static std::string workdir;
 static int         reloads = 0;
 // NP_SYSTEM=snes: the SNES core (SPEC.md 10); NP_SYSTEM=gb2p: Game Boy 2P (SPEC.md 11);
 // NP_SYSTEM=arcade: a jtframe arcade core loaded from an MRA (SPEC.md 12); else NES
-static bool        snes = false, gb2p = false, arcade = false, gba = false;
+static bool        snes = false, gb2p = false, arcade = false, gba = false, neogeo = false;
 static uint64_t    gba_mb[0x1000 / 8];      // GBA: the wireless adapter's mailbox (gba_rfu.sv's side is faked below)
 static sw_struct   sw;                      // arcade: the DIP switches as mra_loader keeps them
 static std::string dip_sends;               // arcade: what went to the core, in order
@@ -46,7 +48,7 @@ static int         spi_cmd = -1, spi_words = 0;
 // --- stubs for the MiSTer functions netplay.cpp uses ------------------------
 
 // arcade: the MRA's set name, and with orig the core's own name (as Main has them)
-char *user_io_get_core_name(int orig) { static char n[] = "NES", sn[] = "SNES", g[] = "GAMEBOY2P", a[] = "bublboblr", ao[] = "JTBUBL", ga[] = "GBA"; return gba ? ga : arcade ? (orig ? ao : a) : gb2p ? g : snes ? sn : n; }
+char *user_io_get_core_name(int orig) { static char n[] = "NES", sn[] = "SNES", g[] = "GAMEBOY2P", a[] = "bublboblr", ao[] = "JTBUBL", ga[] = "GBA", ng[] = "NEOGEO"; return neogeo ? ng : gba ? ga : arcade ? (orig ? ao : a) : gb2p ? g : snes ? sn : n; }
 char *user_io_get_core_path(const char *, int) { static char p[] = "games/NES", sp[] = "games/SNES", g[] = "games/GAMEBOY2P", ga[] = "games/GBA"; return gba ? ga : gb2p ? g : snes ? sp : p; }
 char is_arcade() { return arcade; }
 static bool menu_mode = false;              // NP_MENU: the join starts in the main menu
@@ -76,6 +78,9 @@ char *user_io_get_confstr(int index)
 	// GBA as GBA.sv's CONF_STR: the Link Port and Netplay options (SPEC.md 13)
 	static char gn[] = "GBA", gl[] = "P2O[44],Link Port,Off,Wireless Adapter", gnp[] = "P2O[46:45],Netplay,netplay.ini,Off,Host,Join";
 	if (gba) return index == 0 ? gn : index == 1 ? gl : index == 2 ? gnp : index == 3 ? b : nullptr;
+	// Neo Geo as neogeo.sv's CONF_STR (SPEC.md 14.2)
+	static char nn[] = "NEOGEO", nl[] = "FS1,*,Load ROM set", nnp[] = "oDE,Netplay,netplay.ini,Off,Host,Join";
+	if (neogeo) return index == 0 ? nn : index == 1 ? nl : index == 2 ? nnp : index == 3 ? b : nullptr;
 	return index == 0 ? (gb2p ? ga : snes ? sa : a) : index == 1 ? b : nullptr;
 }
 
@@ -85,8 +90,8 @@ static bool osd_visible = false;            // NP_OSD_STEPS: the OSD is open whi
 char user_io_osd_is_visible() { return osd_visible; }
 uint32_t user_io_status_get(const char *opt, int)
 {
-	if (!strcmp(opt, gba ? "[46:45]" : arcade ? "[127:126]" : gb2p ? "[47:46]" : snes ? "[59:58]" : "[89:88]")) return osd_netplay;
-	if (arcade) return 0;
+	if (!strcmp(opt, gba || neogeo ? "[46:45]" : arcade ? "[127:126]" : gb2p ? "[47:46]" : snes ? "[59:58]" : "[89:88]")) return osd_netplay;
+	if (arcade || neogeo) return 0;   // Neo Geo: AES, NTSC, UniBIOS, DIPs off
 	if (gb2p) return !strcmp(opt, "[6]") ? status6 : 0;
 	if (snes && (!strcmp(opt, "[22:21]") || !strcmp(opt, "[45:44]"))) return 1;   // WRAM/ARAM 00FF
 	if (!strcmp(opt, "[66:65]")) return 1;   // RAM Clear $00
@@ -137,7 +142,7 @@ void Info(const char *message, int, int, int, int) { printf("[osd] %s\n", messag
 void *shmem_map(uint32_t phys, uint32_t)
 {
 	if (gba) return phys == 0x3C000000 ? (void *)gba_mb : nullptr;
-	if (phys != mailbox_phys(arcade ? SYS_ARCADE : gb2p ? SYS_GB2P : snes ? SYS_SNES : SYS_NES)) { printf("[harness] wrong mailbox address %08x\n", phys); return nullptr; }
+	if (phys != mailbox_phys(neogeo ? SYS_NEOGEO : arcade ? SYS_ARCADE : gb2p ? SYS_GB2P : snes ? SYS_SNES : SYS_NES)) { printf("[harness] wrong mailbox address %08x\n", phys); return nullptr; }
 	return fpga->own;
 }
 
@@ -308,6 +313,114 @@ static int run_arcade(bool host, bool osd, uint32_t want)
 	return ok ? 0 : 1;
 }
 
+// Neo Geo (SPEC.md 14, T3n). The loader, as neogeo_romset_tx does it with
+// netplay: the hook before, the ROM set into the core, the hook after. The
+// core reload (fpga_load_rbf) restarts Main on a MiSTer; here run_neogeo()
+// does what the new process would: a fresh core (DDR3 keeps the mailbox),
+// netplay_start(), and netplay_poll() loads the ROM set it was for.
+static bool        core_reload = false;
+static int         core_reloads = 0;
+static std::thread stepper;
+static std::atomic<bool> stepping { false };
+const char *get_rbf_path() { return "_Console/NeoGeo_netplay.rbf"; }
+int fpga_load_rbf(const char *name, const char *, const char *)
+{
+	printf("[harness] core reload %s\n", name);
+	core_reload = true;
+	return 0;
+}
+int neogeo_romset_tx(char *name, int cd_en)
+{
+	if (netplay_neogeo_before(name, cd_en)) return 1;
+	printf("[harness] ROM set %s loaded\n", name);
+	fpga->loaded = true;
+	netplay_neogeo_loaded(name, cd_en);
+	return 1;
+}
+static void step_start()
+{
+	stepping = true;
+	stepper = std::thread([] { while (stepping) { fpga->step(now_ms()); usleep(300); } });
+}
+static void step_stop() { stepping = false; if (stepper.joinable()) stepper.join(); }
+
+// NP_NEO_RAN: this side plays the game alone first (OSD Off): the session then
+// needs the core loaded again (SPEC.md 14.2). NP_ROMSALT=n: another ROM set
+// on the join, NP_BIOSSALT=n: another BIOS (the handshake must refuse them;
+// run_udp_test.sh NP_EXPECT checks the reason).
+static int run_neogeo(bool host, uint32_t want)
+{
+	std::string home = getFullPath("games/NeoGeo"), set = home + "/game";
+	mkdir(getFullPath("games"), 0755);
+	mkdir(home.c_str(), 0755);
+	mkdir(set.c_str(), 0755);
+	// the salts give the join (only) another ROM set or BIOS
+	int salt = !host && getenv("NP_ROMSALT") ? atoi(getenv("NP_ROMSALT")) : 0, bsalt = !host && getenv("NP_BIOSSALT") ? atoi(getenv("NP_BIOSSALT")) : 0;
+	make_rom((set + "/prom").c_str(), 1 + salt);
+	make_rom((set + "/m1rom").c_str(), 2);
+	make_rom((set + "/crom0").c_str(), 3 + (host ? 0 : 9));   // the sprites may differ: not part of the identity
+	make_rom((home + "/uni-bios.rom").c_str(), 4 + bsalt);
+	make_rom((home + "/sfix.sfix").c_str(), 5);
+	make_rom((home + "/000-lo.lo").c_str(), 6);
+	char game[] = "games/NeoGeo/game";
+
+	fpga = new FakeFpga(host ? 0 : 1, SYS_NEOGEO);
+	step_start();
+	netplay_start();
+	bool ran_first = getenv("NP_NEO_RAN") && host;
+	if (ran_first)
+	{
+		uint32_t o = osd_netplay;
+		osd_netplay = 1;                          // Off: no session, the machine runs
+		neogeo_romset_tx(game, 0);
+		for (uint64_t t = now_ms(); now_ms() - t < 300; usleep(1000)) netplay_poll();
+		if (!fpga->ran) { printf("[harness] the machine did not run\n"); return 1; }
+		osd_netplay = o;
+	}
+	neogeo_romset_tx(game, 0);
+
+	uint64_t t0 = now_ms();
+	uint64_t limit = getenv("NP_EXPECT") ? 8000 : 60000;   // a refused one ends early
+	while (fpga->frame < want && now_ms() - t0 < limit)
+	{
+		if (core_reload)
+		{
+			// what the restarted Main sees: a fresh core, DDR3 as it was
+			core_reload = false;
+			core_reloads++;
+			step_stop();
+			FakeFpga *old = fpga;
+			fpga = new FakeFpga(host ? 0 : 1, SYS_NEOGEO);
+			memcpy(fpga->own, old->own, sizeof(fpga->own));
+			fpga->mb.wr(MB_MAGIC, mailbox_magic(SYS_NEOGEO));
+			fpga->status();
+			delete old;
+			step_start();
+			netplay_start();
+		}
+		netplay_poll();
+		usleep(500);
+	}
+	uint32_t reached = fpga->frame;
+	// a refused session: wait for the messages to show (1.5 s each)
+	for (uint64_t t = now_ms(); now_ms() - t < (getenv("NP_EXPECT") ? 6000 : 500); usleep(500)) netplay_poll();
+	netplay_stop();
+	step_stop();
+
+	uint64_t digest = 1469598103934665603ULL;
+	uint32_t n = 0;
+	for (auto &p : fpga->seen)
+	{
+		if (n++ >= want) break;
+		digest = (digest ^ p.first) * 1099511628211ULL;
+		digest = (digest ^ p.second) * 1099511628211ULL;
+	}
+	int want_core = ran_first ? 1 : 0;
+	if (core_reloads != want_core) printf("[harness] %d core reloads, expected %d\n", core_reloads, want_core);
+	printf("RESULT frames=%u stalls=%u reloads=%d core_reloads=%d digest=%016llx\n", reached, fpga->stalls, reloads, core_reloads, (unsigned long long)digest);
+	return (reached >= want && reloads == 0 && core_reloads == want_core) ? 0 : 1;
+}
+
 // GBA with the wireless adapter (SPEC.md 13.6, T3w): the core's side of the
 // mailbox as gba_rfu.sv does it, one command at a time; the scripts are what a
 // game sends (LinkRawWireless): the host opens a room and waits for a client
@@ -469,6 +582,7 @@ int main(int argc, char **argv)
 	gb2p = getenv("NP_SYSTEM") && !strcasecmp(getenv("NP_SYSTEM"), "gb2p");
 	arcade = getenv("NP_SYSTEM") && !strcasecmp(getenv("NP_SYSTEM"), "arcade");
 	gba = getenv("NP_SYSTEM") && !strcasecmp(getenv("NP_SYSTEM"), "gba");
+	neogeo = getenv("NP_SYSTEM") && !strcasecmp(getenv("NP_SYSTEM"), "neogeo");
 	two = gb2p && getenv("NP_TWO") != nullptr;
 	const char *sysdir = gb2p ? "GAMEBOY2P" : snes ? "SNES" : "NES", *ext = gb2p ? ".gb" : snes ? ".sfc" : ".nes";
 	if (argc == 4 && !strcmp(argv[1], "makerom")) { make_rom(argv[2], atoi(argv[3])); return 0; }
@@ -501,6 +615,7 @@ int main(int argc, char **argv)
 
 	if (arcade) return run_arcade(host, osd, want);
 	if (gba) return run_gba(host);
+	if (neogeo) return run_neogeo(host, want);
 
 	std::string game = std::string("game") + ext;
 	if (server)

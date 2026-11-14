@@ -44,6 +44,7 @@ Status decode_status(uint64_t w)
 	s.state  = (uint8_t)((w >> 24) & 0x07);
 	s.error  = (uint8_t)(w >> 16);
 	s.stalls = (uint16_t)w;
+	s.ran    = (w >> 27) & 1;
 	return s;
 }
 
@@ -86,6 +87,14 @@ uint32_t pack_settings(const SnesSettings &s)
 	     | (uint32_t)(s.sufami_swap & 1) << 12;
 }
 
+uint32_t pack_settings(const NeoSettings &s)
+{
+	return (uint32_t)(s.sys_type & 1)
+	     | (uint32_t)(s.video & 1) << 1
+	     | (uint32_t)(s.bios_orig & 1) << 2
+	     | (uint32_t)(s.dips & 7) << 3;
+}
+
 const char *reject_text(uint8_t r)
 {
 	switch (r)
@@ -104,6 +113,7 @@ const char *reject_text(uint8_t r)
 	case REJ_CHIP:      return "Game chip not supported in netplay";
 	case REJ_OTHER_SYSTEM: return "The other player runs another console";
 	case REJ_NVRAM:     return "Games with NVRAM are not supported yet";
+	case REJ_BIOS:      return "Different BIOS files";
 	default:          return "Rejected";
 	}
 }
@@ -112,6 +122,10 @@ const char *reject_text(System s, uint8_t r)
 {
 	if (s == SYS_ARCADE && r == REJ_ROM)  return "Different ROM set (MRA or zip)";
 	if (s == SYS_ARCADE && r == REJ_CORE) return "Different core version (update both)";
+	if (s == SYS_NEOGEO && r == REJ_ROM)  return "Different ROM set";
+	if (s == SYS_NEOGEO && r == REJ_CORE) return "Different core version (update both)";
+	if (s == SYS_NEOGEO && r == REJ_SYSTEM) return "Neo Geo CD is not supported";
+	if (s == SYS_NEOGEO && r == REJ_SETTINGS) return "Different System Type, Video Mode, BIOS or DIP setting";
 	return reject_text(r);
 }
 
@@ -145,6 +159,13 @@ uint8_t check_local_arcade(uint8_t rom_ok, uint8_t delay)
 {
 	if (delay < 2 || delay > 15) return REJ_DELAY;
 	if (rom_ok) return REJ_NVRAM;
+	return REJ_OK;
+}
+
+uint8_t check_local_neogeo(uint8_t rom_ok, uint8_t delay)
+{
+	if (delay < 2 || delay > 15) return REJ_DELAY;
+	if (rom_ok) return REJ_SYSTEM;
 	return REJ_OK;
 }
 

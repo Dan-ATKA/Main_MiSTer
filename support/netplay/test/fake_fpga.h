@@ -38,6 +38,15 @@ struct FakeFpga
 	std::vector<uint16_t> posted;                    // LOCAL[] per frame
 	std::function<uint16_t(uint64_t)> pad;
 
+	// Neo Geo (rtl/netplay/neogeo_netplay.sv, SPEC.md 14.3): arms only on a
+	// heartbeat that moves, ends on one that stands for 350 ms, takes the
+	// session from CTRL while armed, and says when the machine has run
+	bool     loaded = false;                // a ROM set is in: the machine runs unless held
+	bool     ran = false;
+	bool     hb_seen = false;
+	uint16_t hb_last = 0;
+	uint64_t hb_t = 0;
+
 	explicit FakeFpga(int i, System s = SYS_NES) : id(i), sys(s)
 	{
 		mb.wr(MB_MAGIC, mailbox_magic(sys));
@@ -45,7 +54,7 @@ struct FakeFpga
 		pad = [i, m](uint64_t now) { return (uint16_t)(((now / (37 + 11 * i)) * (i ? 0x5B5 : 0x3D3)) & m); };
 	}
 
-	void status() { mb.wr(MB_STATUS, (uint64_t)frame << 32 | (uint64_t)state << 24 | (uint64_t)error << 16 | stalls); }
+	void status() { mb.wr(MB_STATUS, (uint64_t)frame << 32 | (uint64_t)(ran ? 1 : 0) << 27 | (uint64_t)state << 24 | (uint64_t)error << 16 | stalls); }
 
 	bool fetch(uint32_t f, uint16_t *p1, uint16_t *p2)
 	{
@@ -82,11 +91,23 @@ struct FakeFpga
 		uint64_t ctrl = mb.rd(MB_CTRL);
 		bool ok = (uint32_t)(ctrl >> 32) == CTRL_MAGIC;   // as rtl/netplay.sv
 		bool en = ok && (ctrl & 1), run = ok && (ctrl & 2);
+		if (sys == SYS_NEOGEO)
+		{
+			uint16_t hb = (uint16_t)(ctrl >> 16);
+			bool moved = ok && hb_seen && hb != hb_last;
+			hb_seen = ok;
+			hb_last = hb;
+			if (moved) hb_t = now;
+			if (state == FS_IDLE && !moved) en = false;          // a CTRL word nobody changes is left over
+			if (state != FS_IDLE && now - hb_t > 350) en = false; // the heartbeat stopped
+			if (state == FS_ARMED && en) sess = (uint8_t)(ctrl >> 8);
+			if (loaded && (state == FS_IDLE || state == FS_RUN) && !ran) { ran = true; status(); }   // the machine runs
+		}
 
 		switch (state)
 		{
 		case FS_IDLE:
-			if (en) { state = FS_ARMED; sess = (uint8_t)(ctrl >> 8); join = (ctrl >> 2) & 1; frame = 0; error = 0; stalls = 0; have0 = have1 = false; status(); }
+			if (en) { state = FS_ARMED; sess = (uint8_t)(ctrl >> 8); join = (ctrl >> 2) & 1; frame = 0; error = 0; stalls = 0; have0 = have1 = false; hb_t = now; status(); }
 			break;
 		case FS_ARMED:
 			if (!en) { state = FS_IDLE; status(); }

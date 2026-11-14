@@ -77,7 +77,7 @@ static LocalInfo make_info(System sys = SYS_NES)
 	li.snes.wram = 1;
 	li.snes.aram = 3;
 	memcpy(li.core_build, sys == SYS_SNES ? "SNES_20261103___" : sys == SYS_GB2P ? "GAMEBOY2P_261107"
-	                     : sys == SYS_ARCADE ? "v4f2a91c_jtbubl_" : "NES_20261030____", 16);
+	                     : sys == SYS_ARCADE ? "v4f2a91c_jtbubl_" : sys == SYS_NEOGEO ? "NEOGEO_261114___" : "NES_20261030____", 16);
 	if (sys == SYS_ARCADE) memcpy(li.rom2_md5, li.rom_md5, 16), li.dip = 0xFFFF;
 	memset(li.rom_md5, 0xAB, 16);
 	memset(li.rom2_md5, 0xCD, 16);
@@ -894,6 +894,72 @@ static void test_arcade_record_replay()
 	CHECKM(p.dip() == 0xBEEF, "replay dip %llx", (unsigned long long)p.dip());
 }
 
+// Neo Geo (SPEC.md 14): the heartbeat in CTRL, the settings, the `ran` bit, and
+// the session's start on a core armed before the ROM set loaded
+static void test_neogeo()
+{
+	printf("neogeo: heartbeat, settings, pre-armed start, a heartbeat that stops\n");
+	CHECK((uint32_t)ctrl_word(true, false, 0x5A, false, 0x1234) == 0x12345A01u);
+	CHECK((uint32_t)(ctrl_word(true, true, 0x5A, false, 0x1234) >> 32) == CTRL_MAGIC);
+	CHECK(ctrl_word(false, false, 0x5A, false, 0x1234) == 0);
+	CHECK(mailbox_phys(SYS_NEOGEO) == 0x3FC00000 && mailbox_magic(SYS_NEOGEO) == MAGIC_NEOGEO && joy12(SYS_NEOGEO));
+	CHECK(proto_version(SYS_NEOGEO) == PROTO_VERSION_ARCADE);
+	CHECK(decode_status(1ull << 27 | 3ull << 24).ran && decode_status(1ull << 27 | 3ull << 24).state == FS_RUN);
+	CHECK(!decode_status(3ull << 24).ran);
+	{
+		NeoSettings a {}, b {};
+		CHECK(pack_settings(a) == pack_settings(b));
+		b.sys_type = 1; CHECK(pack_settings(a) != pack_settings(b)); b = a;
+		b.video = 1;    CHECK(pack_settings(a) != pack_settings(b)); b = a;
+		b.bios_orig = 1; CHECK(pack_settings(a) != pack_settings(b)); b = a;
+		b.dips = 4;     CHECK(pack_settings(a) != pack_settings(b));
+	}
+	CHECK(check_local_neogeo(0, 3) == REJ_OK && check_local_neogeo(1, 3) == REJ_SYSTEM && check_local_neogeo(0, 1) == REJ_DELAY);
+
+	LocalInfo li = make_info(SYS_NEOGEO);
+	// 1. Not armed before the load: the machine has run, no session
+	{
+		FakeFpga f(0, SYS_NEOGEO);
+		Recording rec;
+		Session r(M_RECORD, 3, f.mb, nullptr, &rec, 9);
+		r.set_local(li);
+		uint64_t now = 0;
+		while (r.phase() != PH_DONE && now < 1000) { now++; r.step(now); f.step(now); }
+		CHECKM(r.failed() && strstr(r.message(), "load the game again"), "not armed: %s", r.message());
+	}
+	// 2. Armed (session 0, a moving heartbeat) before the load: the session
+	//    runs, and the core takes the session's id while it is armed
+	{
+		FakeFpga f(0, SYS_NEOGEO);
+		Recording rec;
+		uint64_t now = 0;
+		for (uint16_t hb = 1; f.state != FS_ARMED && now < 100; hb++) { now++; f.mb.wr(MB_CTRL, ctrl_word(true, false, 0, false, hb)); f.step(now); }
+		CHECK(f.state == FS_ARMED && f.sess == 0);
+		f.loaded = true;
+		Session r(M_RECORD, 3, f.mb, nullptr, &rec, 9);
+		r.set_local(li);
+		while (f.frame < 300 && now < 60000)
+		{
+			now++;
+			r.step(now); f.step(now);
+			if (r.reload_requested() && now % 40 == 0) r.reload_done(now);
+		}
+		CHECKM(f.frame >= 300 && !r.failed(), "pre-armed: frame %u, %s", f.frame, r.message());
+		CHECK(f.sess == r.session_id() && f.sess != 0);
+		CHECK(f.ran);
+		// 3. The heartbeat stops (Main hangs): the core ends the session
+		for (uint64_t t = 0; t < 400; t++) { now++; f.step(now); }
+		CHECK(f.state == FS_IDLE && (f.error & FE_CTRL_DROP));
+	}
+	// 4. A CTRL word left in DDR3 (enabled, the heartbeat standing) never arms the core
+	{
+		FakeFpga f(0, SYS_NEOGEO);
+		f.mb.wr(MB_CTRL, ctrl_word(true, false, 0, false, 77));
+		for (uint64_t now = 1; now < 2000; now++) f.step(now);
+		CHECK(f.state == FS_IDLE);
+	}
+}
+
 int main()
 {
 	test_packets();
@@ -930,6 +996,7 @@ int main()
 	test_arcade_session();
 	test_arcade_rejects();
 	test_arcade_record_replay();
+	test_neogeo();
 
 	if (g_fail) { printf("FAIL: %d of %d checks\n", g_fail, g_checks); return 1; }
 	printf("PASS: %d checks\n", g_checks);

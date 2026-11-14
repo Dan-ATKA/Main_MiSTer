@@ -24,6 +24,17 @@ void Session::set_local(const LocalInfo &info)
 {
 	info_ = info;
 	have_info_ = true;
+	// Neo Geo: the main thread armed the core (session 0) before the ROM set
+	// loaded; keep it armed until the session has an id (SPEC.md 14.2)
+	if (sys() == SYS_NEOGEO) { ctrl_en_ = true; ctrl_run_ = false; }
+}
+
+void Session::set_ctrl(bool enable, bool run)
+{
+	ctrl_en_ = enable;
+	ctrl_run_ = run;
+	bool neo = sys() == SYS_NEOGEO;
+	mb_.wr(MB_CTRL, ctrl_word(enable, run, sess_, plays_gb2(), neo ? ++hb_ : 0));
 }
 
 // ---------------------------------------------------------------------------
@@ -47,7 +58,7 @@ void Session::fail(uint64_t now, uint8_t bye_reason, const char *fmt, ...)
 	va_end(ap);
 	msg_seq_++;
 
-	if (phase_ >= PH_ARM) mb_.wr(MB_CTRL, ctrl_word(false, false, sess_));
+	if (phase_ >= PH_ARM || ctrl_en_) set_ctrl(false, false);
 	if (net_ && phase_ >= PH_HANDSHAKE)
 	{
 		Packet p {};
@@ -64,7 +75,7 @@ void Session::fail(uint64_t now, uint8_t bye_reason, const char *fmt, ...)
 void Session::finish_ok(uint64_t now, const char *text)
 {
 	(void)now;
-	mb_.wr(MB_CTRL, ctrl_word(false, false, sess_));
+	set_ctrl(false, false);
 	say("%s", text);
 	phase_ = PH_DONE;
 }
@@ -114,6 +125,7 @@ uint32_t Session::packed_settings() const
 	case SYS_SNES: return pack_settings(info_.snes);
 	case SYS_GB2P: return pack_settings(info_.gb);
 	case SYS_ARCADE: return 0;   // the DIP switches are the host's (SPEC.md 12.4)
+	case SYS_NEOGEO: return pack_settings(info_.neo);
 	default:       return pack_settings(info_.settings);
 	}
 }
@@ -130,6 +142,7 @@ uint8_t Session::compare_peer(const Hello &h) const
 	if (memcmp(h.sav_md5, info_.sav_md5, 16)) return REJ_SAV;
 	if (h.settings != packed_settings()) return REJ_SETTINGS;
 	if (sys() == SYS_GB2P && memcmp(h.boot_md5, info_.boot_md5, 16)) return REJ_SETTINGS;
+	if (sys() == SYS_NEOGEO && memcmp(h.boot_md5, info_.boot_md5, 16)) return REJ_BIOS;
 	return REJ_OK;
 }
 
@@ -137,6 +150,9 @@ uint8_t Session::compare_peer(const Hello &h) const
 
 void Session::step(uint64_t now)
 {
+	// Neo Geo: a new heartbeat on every step while CTRL is enabled (SPEC.md 14.3)
+	if (sys() == SYS_NEOGEO && ctrl_en_ && phase_ != PH_DONE) set_ctrl(ctrl_en_, ctrl_run_);
+
 	// Drain the socket first: handshake and run both depend on it.
 	if (net_ && phase_ != PH_DONE && phase_ != PH_WAIT_CORE)
 	{
@@ -151,21 +167,34 @@ void Session::step(uint64_t now)
 	{
 	case PH_WAIT_CORE:
 		if (!have_info_ || mb_.rd(MB_MAGIC) != mailbox_magic(sys())) break;
+		if (sys() == SYS_NEOGEO)
+		{
+			// The core was armed before the ROM set loaded and holds the
+			// machine in reset (SPEC.md 14.2). Not armed: it has run, and a
+			// session would start from what the game left behind.
+			if (decode_status(mb_.rd(MB_STATUS)).state != FS_ARMED)
+			{
+				fail(now, 0, "Netplay: load the game again (the core was not held)");
+				break;
+			}
+		}
 		// A previous session may have just written CTRL=0: wait until the core
 		// has seen it, or a fast re-arm would land before it ever went IDLE.
-		if (decode_status(mb_.rd(MB_STATUS)).state != FS_IDLE)
+		else if (decode_status(mb_.rd(MB_STATUS)).state != FS_IDLE)
 		{
-			mb_.wr(MB_CTRL, ctrl_word(false, false, 0));
+			set_ctrl(false, false);
 			break;
 		}
 		{
 			uint8_t r = sys() == SYS_SNES ? check_local(info_.snes, info_.rom_region, delay_)
 			          : sys() == SYS_GB2P ? check_local(info_.gb, info_.rom_region, delay_)
 			          : sys() == SYS_ARCADE ? check_local_arcade(info_.rom_region, delay_)
+			          : sys() == SYS_NEOGEO ? check_local_neogeo(info_.rom_region, delay_)
 			                              : check_local(info_.settings, info_.rom_region, delay_);
 			if (r != REJ_OK)
 			{
-				// nothing armed yet: no BYE, no CTRL write
+				// nothing armed yet: no BYE, no CTRL write (Neo Geo: the machine goes)
+				if (ctrl_en_) set_ctrl(false, false);
 				say("Netplay: %s", reject_text(sys(), r));
 				failed_ = true;
 				phase_ = PH_DONE;
@@ -352,7 +381,7 @@ void Session::arm(uint64_t now)
 		mb_.wr(MB_CRC + i * 8, INVALID_WORD);
 		mb_.wr(MB_INPUT + i * 8, INVALID_WORD);
 	}
-	mb_.wr(MB_CTRL, ctrl_word(true, false, sess_, plays_gb2()));
+	set_ctrl(true, false);
 	phase_ = PH_ARM;
 	t_phase_ = now;
 	say("Netplay: arming core");
@@ -368,7 +397,7 @@ void Session::reload_done(uint64_t now)
 
 void Session::start_run(uint64_t now)
 {
-	mb_.wr(MB_CTRL, ctrl_word(true, true, sess_, plays_gb2()));
+	set_ctrl(true, true);
 	phase_ = PH_RUN;
 	t_rx_ = now;
 	t_input_ = 0;

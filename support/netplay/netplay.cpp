@@ -23,6 +23,7 @@
 #include <deque>
 #include <set>
 #include <vector>
+#include <algorithm>
 #include <pthread.h>
 #include "rfu.h"
 #include "rfu_mailbox.h"
@@ -44,6 +45,8 @@
 #include "md5.h"
 #include "../snes/snes.h"
 #include "../arcade/mra_loader.h"
+#include "../neogeo/neogeo_loader.h"
+#include "../../fpga_io.h"
 
 #include "netplay.h"
 #include "netplay_proto.h"
@@ -684,6 +687,13 @@ static std::atomic<uint64_t> reload_dip { 0 };  // arcade: the session's DIP swi
 static std::atomic<uint32_t> dip_live { 0 };
 static bool              own_reload = false; // main thread only
 
+// Neo Geo (SPEC.md 14.2): a session starts on a machine that has not run since
+// the FPGA was loaded, armed before the ROM set loads.
+static std::atomic<bool> neo_prearm { false };   // main -> thread: keep CTRL enabled (session 0) with a heartbeat
+static std::atomic<bool> neo_armed { false };    // thread -> main: the core holds the machine (ARMED)
+static bool              neo_ran = false;        // main thread: a ROM set was loaded since this core was (the machine has run)
+static std::string       neo_pending;            // main thread: a ROM set to load once the core is up again
+
 static std::mutex        msg_mtx;
 static std::deque<std::string> msg_queue;    // shown one after the other, each for a while
 static std::deque<std::string> log_queue;    // only for netplay.log (diagnostics), same mutex
@@ -869,6 +879,31 @@ static void *netplay_thread(void *)
 				uint8_t seed = (uint8_t)((now ^ (now >> 8) ^ getpid()) | 1);
 				s = new Session(mode, cfg.delay, mb, udp, &rec, seed);
 				s->set_local(li);
+			}
+			neo_prearm = false;              // the session's CTRL from now on (none: the machine goes)
+		}
+
+		// Neo Geo: armed before the ROM set loads; the session takes over CTRL
+		// once it exists (SPEC.md 14.2)
+		if (core_sys == SYS_NEOGEO && !s)
+		{
+			static uint16_t hb = 0;
+			static bool on = false;
+			static uint64_t since = 0;
+			if (neo_prearm && !on) since = now;
+			// a load that never finished (no ROM set): the machine must not wait forever
+			if (neo_prearm && now - since > 120000) { neo_prearm = false; post_message("Netplay: no game loaded"); }
+			if (neo_prearm)
+			{
+				mb.wr(MB_CTRL, ctrl_word(true, false, 0, false, ++hb));
+				neo_armed = decode_status(mb.rd(MB_STATUS)).state == FS_ARMED;
+				on = true;
+			}
+			else if (on)
+			{
+				mb.wr(MB_CTRL, ctrl_word(false, false, 0));
+				neo_armed = false;
+				on = false;
 			}
 		}
 
@@ -2044,10 +2079,17 @@ static bool gba_has_wireless()
 }
 
 // The loaded core: SYS_NES, SYS_SNES, SYS_GB2P, SYS_ARCADE, SYS_GBA, or -1 for one without netplay
+// The Neo Geo netplay core: the OSD option "Netplay" (SPEC.md 14.2)
+static bool neogeo_has_netplay()
+{
+	return confstr_any([](const char *p) { return strstr(p, ",Netplay,netplay.ini,") != nullptr; });
+}
+
 static int netplay_system()
 {
 	const char *n = user_io_get_core_name();
 	if (!strcasecmp(n, "GBA") && gba_has_wireless()) return SYS_GBA;
+	if (!strcasecmp(n, "NEOGEO") && neogeo_has_netplay()) return SYS_NEOGEO;
 	if (!strcasecmp(n, "NES")) return SYS_NES;
 	if (!strcasecmp(n, "SNES")) return SYS_SNES;
 	if (!strcasecmp(n, "GAMEBOY2P")) return SYS_GB2P;
@@ -2064,6 +2106,7 @@ static const char *osd_netplay_bits()
 	case SYS_GB2P:   return "[47:46]";
 	case SYS_ARCADE: return "[127:126]";
 	case SYS_GBA:    return "[46:45]";
+	case SYS_NEOGEO: return "[46:45]";
 	default:         return "[89:88]";
 	}
 }
@@ -2214,6 +2257,160 @@ static unsigned char gb_index(const std::string &name)
 
 static void begin_session(const char *name, unsigned char index, char opensave);
 
+// ---------------------------------------------------------------------------
+// Neo Geo (SPEC.md 14)
+
+// The ROM set's identity: a folder (the Darksoft layout) by the files the game
+// runs from, all but the sprites (crom*) and the ADPCM samples (vrom*), which
+// decide no game timing and are most of the size; a .zip or .neo by the file.
+static bool neogeo_md5(const char *name, uint8_t out[16])
+{
+	std::string full = getFullPath(name);
+	struct stat st;
+	if (stat(full.c_str(), &st)) return false;
+	if (!S_ISDIR(st.st_mode)) return md5_file(name, out, nullptr, 0);
+	std::vector<std::string> files;
+	if (DIR *d = opendir(full.c_str()))
+	{
+		while (dirent *e = readdir(d))
+		{
+			std::string n = e->d_name;
+			if (n.empty() || n[0] == '.' || !strncasecmp(n.c_str(), "crom", 4) || !strncasecmp(n.c_str(), "vrom", 4)) continue;
+			struct stat fs;
+			if (!stat((full + "/" + n).c_str(), &fs) && S_ISREG(fs.st_mode)) files.push_back(n);
+		}
+		closedir(d);
+	}
+	if (files.empty()) return false;
+	std::sort(files.begin(), files.end());
+	MD5Context ctx;
+	MD5Init(&ctx);
+	uint8_t buf[16384];
+	for (const std::string &n : files)
+	{
+		MD5Update(&ctx, (const uint8_t *)n.c_str(), (unsigned)n.size() + 1);
+		FILE *f = fopen((full + "/" + n).c_str(), "rb");
+		if (!f) return false;
+		size_t k;
+		while ((k = fread(buf, 1, sizeof(buf), f)) > 0) MD5Update(&ctx, buf, (unsigned)k);
+		fclose(f);
+	}
+	MD5Final(out, &ctx);
+	return true;
+}
+
+// The BIOS files the loader sends (neogeo_romset_tx): the system ROM it picks,
+// sfix.sfix and 000-lo.lo, from the folder they are in (the ROM set's, or a
+// folder above it).
+static bool neogeo_bios_md5(const char *name, uint8_t out[16])
+{
+	std::string dir = getFullPath(name);
+	for (int up = 0; up < 3; up++)
+	{
+		size_t sl = dir.rfind('/');
+		if (sl == std::string::npos) return false;
+		dir.resize(sl);
+		struct stat st;
+		if (!stat((dir + "/000-lo.lo").c_str(), &st)) break;
+		if (up == 2) return false;
+	}
+	bool orig = user_io_status_get("[22]") & 1, mvs = user_io_status_get("[1]") & 1;
+	struct stat st;
+	std::string sys = (!orig && !stat((dir + "/uni-bios.rom").c_str(), &st)) ? "uni-bios.rom" : mvs ? "sp-s2.sp1" : "neo-epo.sp1";
+	MD5Context ctx;
+	MD5Init(&ctx);
+	uint8_t buf[16384];
+	for (const std::string &n : { sys, std::string("sfix.sfix"), std::string("000-lo.lo") })
+	{
+		MD5Update(&ctx, (const uint8_t *)n.c_str(), (unsigned)n.size() + 1);
+		FILE *f = fopen((dir + "/" + n).c_str(), "rb");
+		if (!f) continue;                   // the loader goes on without it, so does the md5
+		size_t k;
+		while ((k = fread(buf, 1, sizeof(buf), f)) > 0) MD5Update(&ctx, buf, (unsigned)k);
+		fclose(f);
+	}
+	MD5Final(out, &ctx);
+	return true;
+}
+
+// The ROM set to load once the core is up again: the core reload restarts
+// Main, and DDR3 keeps what is in it. Behind the mailbox's rings: magic, the
+// time (CLOCK_MONOTONIC ms, which a restart of Main keeps), the path. Taken
+// only within 30 s, so nothing left over ever loads a game by itself.
+constexpr uint32_t NEO_PEND = 0x3000;
+constexpr uint64_t NEO_PEND_MAGIC = 0x31444E4550504E4EULL;   // "NNPPEND1"
+
+static void neo_pending_put(const char *name)
+{
+	volatile uint8_t *m = (volatile uint8_t *)shmem_map(mailbox_phys(SYS_NEOGEO), MB_SIZE);
+	if (!m) return;
+	Mailbox mb { m };
+	size_t n = strlen(name);
+	if (n > MB_SIZE - NEO_PEND - 24) n = MB_SIZE - NEO_PEND - 24;
+	for (size_t i = 0; i <= n; i++) m[NEO_PEND + 16 + i] = i < n ? (uint8_t)name[i] : 0;
+	mb.wr(NEO_PEND + 8, now_ms());
+	mb.wr(NEO_PEND, NEO_PEND_MAGIC);
+	shmem_unmap((void *)m, MB_SIZE);
+}
+
+static std::string neo_pending_take()
+{
+	std::string r;
+	volatile uint8_t *m = (volatile uint8_t *)shmem_map(mailbox_phys(SYS_NEOGEO), MB_SIZE);
+	if (!m) return r;
+	Mailbox mb { m };
+	if (mb.rd(NEO_PEND) == NEO_PEND_MAGIC && now_ms() - mb.rd(NEO_PEND + 8) < 30000)
+		for (size_t i = NEO_PEND + 16; i < MB_SIZE && m[i]; i++) r += (char)m[i];
+	mb.wr(NEO_PEND, 0);
+	shmem_unmap((void *)m, MB_SIZE);
+	return r;
+}
+
+static Mode current_mode()
+{
+	static const Mode osd_modes[4] = { M_OFF, M_OFF, M_HOST, M_JOIN };
+	uint32_t osd = user_io_status_get(osd_netplay_bits());
+	return osd ? osd_modes[osd & 3] : cfg.mode;
+}
+
+// neogeo_loader, before a ROM set loads. A session needs a machine that has
+// not run since the FPGA was loaded, armed before the load (SPEC.md 14.2):
+// the first load after the core gets armed here; a later one loads the core
+// again first, and the ROM set after it (true: the core is being loaded).
+bool netplay_neogeo_before(const char *name, int cd_en)
+{
+	if (own_reload || !core_armed || core_sys != SYS_NEOGEO) return false;
+	bool ran = neo_ran;
+	neo_ran = true;                         // the machine runs after this load, with or without a session
+	if (cd_en || current_mode() == M_OFF) return false;
+	if (ran)
+	{
+		// the core again, then this ROM set (netplay_start() finds it in DDR3)
+		neo_pending_put(name);
+		post_message("Netplay: loading the core again for a fresh start");
+		netplay_stop();
+		fpga_load_rbf(get_rbf_path());      // does not return on a MiSTer (Main restarts)
+		return true;
+	}
+	if (!thread_running) start_thread();
+	neo_armed = false;
+	neo_prearm = true;
+	for (uint64_t t = now_ms(); !neo_armed && now_ms() - t < 1000; ) usleep(1000);
+	if (!neo_armed)
+	{
+		neo_prearm = false;
+		post_message("Netplay: the core did not respond");
+	}
+	return false;
+}
+
+// neogeo_loader, after the ROM set has loaded
+void netplay_neogeo_loaded(const char *name, int cd_en)
+{
+	if (own_reload || !core_armed || core_sys != SYS_NEOGEO || cd_en || !neo_prearm) return;
+	begin_session(name, 1, 0);
+}
+
 // Arcade hooks from mra_loader.cpp (SPEC.md 12.2)
 void netplay_note_arcade_rom(int index, const unsigned char *md5)
 {
@@ -2340,7 +2537,12 @@ static void begin_session(const char *name_in, unsigned char index, char opensav
 			seq = rom_seq + 1;               // this load's rom_seq, below
 		}
 		std::string arc_id;
-		if (core_sys == SYS_ARCADE)
+		if (core_sys == SYS_NEOGEO)
+		{
+			// ROM sets are folders or zips, not single files: no room folder
+			if (mode == M_JOIN) room = "*";   // the oldest waiting room with this ROM set
+		}
+		else if (core_sys == SYS_ARCADE)
 		{
 			// an MRA from _Arcade/_Netplay joins the room written into it
 			if (osd != 1 && in_rooms(full) && arc_room_id(full, &arc_id))
@@ -2397,6 +2599,15 @@ static void begin_session(const char *name_in, unsigned char index, char opensav
 			return;
 		}
 	}
+	else if (core_sys == SYS_NEOGEO)
+	{
+		if (!neogeo_md5(name, li.rom_md5) || !neogeo_bios_md5(name, li.boot_md5))
+		{
+			post_message("Netplay: cannot read the ROM set or the BIOS");
+			neo_prearm = false;
+			return;
+		}
+	}
 	else if (core_sys == SYS_ARCADE)
 	{
 		// no file to read: the ROM as Main assembled it from the MRA (SPEC.md 12.2)
@@ -2406,7 +2617,7 @@ static void begin_session(const char *name_in, unsigned char index, char opensav
 	}
 	else if (!md5_file(name, li.rom_md5, hdr, sizeof(hdr))) return;
 	if (core_sys != SYS_GB2P) memcpy(li.rom2_md5, li.rom_md5, 16);
-	if (cfg.server[0] && core_sys != SYS_ARCADE && core_sys != SYS_GBA)    // arcade games never come from the server; GBA: each its own game
+	if (cfg.server[0] && core_sys != SYS_ARCADE && core_sys != SYS_GBA && core_sys != SYS_NEOGEO)    // arcade and Neo Geo games never come from the server; GBA: each its own game
 	{
 		std::lock_guard<std::mutex> g(cat_mtx);
 		if (!catalog.empty() && (!catalog.count(md5_hex(li.rom_md5)) || !catalog.count(md5_hex(li.rom2_md5))))
@@ -2416,6 +2627,7 @@ static void begin_session(const char *name_in, unsigned char index, char opensav
 	if (core_sys == SYS_SNES) li.rom_region = snes_refused(name);
 	else if (core_sys == SYS_GB2P) li.rom_region = has_ext(gb_rom1, ".bin") || has_ext(gb_rom2, ".bin");   // MegaDuck
 	else if (core_sys == SYS_ARCADE) li.rom_region = arc_nvram;
+	else if (core_sys == SYS_NEOGEO) li.rom_region = 0;      // a cartridge (CDs never get here)
 	else li.rom_region = rom_region_from_header(hdr, sizeof(hdr), dot ? dot + 1 : "");
 	core_build(li.core_build);
 
@@ -2427,7 +2639,8 @@ static void begin_session(const char *name_in, unsigned char index, char opensav
 	size_t d = sav.rfind('.');
 	if (d != std::string::npos) sav.resize(d);
 	sav += ".sav";
-	if (core_sys == SYS_ARCADE || !md5_file(sav.c_str(), li.sav_md5, nullptr, 0)) memset(li.sav_md5, 0, 16);
+	// Neo Geo: the memory card is unplugged in a session (SPEC.md 14.2)
+	if (core_sys == SYS_ARCADE || core_sys == SYS_NEOGEO || !md5_file(sav.c_str(), li.sav_md5, nullptr, 0)) memset(li.sav_md5, 0, 16);
 
 	if (core_sys == SYS_GB2P)
 	{
@@ -2442,6 +2655,13 @@ static void begin_session(const char *name_in, unsigned char index, char opensav
 		li.gb.ext2       = gb_idx2 >> 6;
 		gb_boot_md5(li.boot_md5);
 		li.rtc_time = local_unix_time();
+	}
+	if (core_sys == SYS_NEOGEO)
+	{
+		li.neo.sys_type  = (uint8_t)user_io_status_get("[1]");
+		li.neo.video     = (uint8_t)user_io_status_get("[3]");
+		li.neo.bios_orig = (uint8_t)user_io_status_get("[22]");
+		li.neo.dips      = (uint8_t)user_io_status_get("[9:7]");
 	}
 	if (core_sys == SYS_SNES)
 	{
@@ -2506,8 +2726,13 @@ void netplay_start(void)
 	gb_rom1.clear(); gb_rom2.clear();   // gb_boot already holds the boot ROMs of this core load
 	arc_xml.clear(); arc_roms.clear(); arc_pending = false; dip_applied = false;
 	core_armed = true;
-	// arcade: no games from the server, no room folder (the games are MRA files, SPEC.md 12.5)
-	if (cfg.server[0] && core_sys != SYS_ARCADE) server_games_start();
+	// arcade: no games from the server, no room folder (the games are MRA files, SPEC.md 12.5);
+	// Neo Geo: none either (ROM sets are folders and zips, SPEC.md 14)
+	if (cfg.server[0] && core_sys != SYS_ARCADE && core_sys != SYS_NEOGEO) server_games_start();
+	// Neo Geo: the core was loaded again for a session; its ROM set follows (netplay_poll)
+	neo_ran = false;
+	neo_prearm = false;
+	if (core_sys == SYS_NEOGEO) neo_pending = neo_pending_take();
 	// GBA: the adapter answers the game from the start, paired or not (SPEC.md 13.4)
 	if (core_sys == SYS_GBA && !thread_running) start_thread();
 }
@@ -2545,6 +2770,14 @@ void netplay_poll(void)
 		}
 	}
 	if (!thread_running && !core_armed) return;   // lobby messages come before any session
+
+	// Neo Geo: the ROM set the core was loaded again for (SPEC.md 14.2)
+	if (core_armed && core_sys == SYS_NEOGEO && !neo_pending.empty())
+	{
+		std::string p = neo_pending;
+		neo_pending.clear();
+		neogeo_romset_tx((char *)p.c_str(), 0);
+	}
 
 	// Arcade: there is no game load to start a session after the MRA, so a
 	// change of the OSD option starts (or stops) one (SPEC.md 12.2)
@@ -2584,7 +2817,12 @@ void netplay_poll(void)
 			opensave = rom_opensave;
 		}
 		own_reload = true;                 // keep netplay_note_file from starting a new session
-		if (core_sys == SYS_ARCADE)
+		if (core_sys == SYS_NEOGEO)
+		{
+			// nothing: the machine has been held in reset since before the
+			// ROM set loaded, and starts when the session does (SPEC.md 14.2)
+		}
+		else if (core_sys == SYS_ARCADE)
 		{
 			// SPEC.md 12.4: no ROM load (the core clears its RAM itself while
 			// armed); the session's DIP switches, the host's, go in instead

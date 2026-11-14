@@ -1,4 +1,4 @@
-// netplay.h — NES, SNES, Game Boy 2P and arcade lockstep netplay, Main_MiSTer integration (SPEC.md 7, 10, 11, 12)
+// netplay.h — NES, SNES, Game Boy 2P, arcade and Neo Geo lockstep netplay, Main_MiSTer integration (SPEC.md 7, 10, 11, 12, 14)
 
 #ifndef NETPLAY_H
 #define NETPLAY_H
@@ -14,5 +14,9 @@ void netplay_note_dip(void);                             // mra_loader: DIP swit
 // ("" when there is none: a message says why), nullptr for any other entry
 const char *netplay_rooms_dir(unsigned char index);
 bool netplay_take_file(const char *name, unsigned char index);   // user_io_file_tx: true = a room was picked, nothing goes to the core
+// Neo Geo (SPEC.md 14.2), from neogeo_romset_tx: before (true = the core is being
+// loaded again for a fresh session, do not load) and after a ROM set loads
+bool netplay_neogeo_before(const char *name, int cd_en);
+void netplay_neogeo_loaded(const char *name, int cd_en);
 
 #endif

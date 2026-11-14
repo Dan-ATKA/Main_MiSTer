@@ -1,4 +1,4 @@
-// netplay_session.h — NES, SNES, Game Boy 2P and arcade netplay session engine (SPEC.md 3, 4, 7, 10, 11, 12)
+// netplay_session.h — NES, SNES, Game Boy 2P, arcade and Neo Geo netplay session engine (SPEC.md 3, 4, 7, 10, 11, 12, 14)
 //
 // Single-threaded and free of OS calls: the mailbox is a plain pointer and
 // the network sits behind Transport, so the whole engine runs in the x86
@@ -57,8 +57,10 @@ struct LocalInfo
 	Settings settings;          // NES
 	SnesSettings snes;          // SNES
 	GbSettings gb;              // Game Boy 2P
+	NeoSettings neo;            // Neo Geo (its BIOS files' md5 in boot_md5)
 	uint8_t  rom_region;        // NES: see rom_region_from_header(); SNES: 0 supported, 1 refused chip;
-	                            // Game Boy 2P: 0 supported, 1 MegaDuck; arcade: 0 supported, 1 NVRAM
+	                            // Game Boy 2P: 0 supported, 1 MegaDuck; arcade: 0 supported, 1 NVRAM;
+	                            // Neo Geo: 0 a cartridge, 1 a CD
 };
 
 // Record/replay data: one controller sample and one CRC per frame.
@@ -136,6 +138,11 @@ private:
 	bool   wide() const { return wide_input(info_.system); }
 	bool   plays_gb2() const { return info_.system == SYS_GB2P && mode_ == M_JOIN; }
 	uint32_t packed_settings() const;
+	// CTRL. Neo Geo: written with a new heartbeat on every step while enabled,
+	// from the start (the main thread armed the core before the ROM set loaded)
+	void set_ctrl(bool enable, bool run);
+	bool       ctrl_en_ = false, ctrl_run_ = false;
+	uint16_t   hb_ = 0;
 
 	Mode       mode_;
 	uint8_t    delay_;

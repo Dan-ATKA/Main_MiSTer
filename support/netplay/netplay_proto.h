@@ -1,4 +1,4 @@
-// netplay_proto.h — NES, SNES, Game Boy 2P and arcade netplay: wire format and mailbox layout (SPEC.md 4, 7, 10, 11, 12)
+// netplay_proto.h — NES, SNES, Game Boy 2P, arcade and Neo Geo netplay: wire format and mailbox layout (SPEC.md 4, 7, 10, 11, 12, 14)
 //
 // Pure data handling with no I/O, so it builds and is unit tested on x86.
 
@@ -15,15 +15,17 @@ namespace netplay {
 // SNES is version 2: a system byte in HELLO and 16-bit input samples. Game Boy
 // 2P is version 3: version 2 plus a second ROM, the boot ROMs and the RTC time
 // in HELLO (SPEC.md 11.5). Arcade (jtframe cores) is version 4: version 3
-// plus the DIP switches (SPEC.md 12.4).
+// plus the DIP switches (SPEC.md 12.4). Neo Geo speaks version 4 too, with its
+// own system byte (SPEC.md 14).
 
-enum System : uint8_t { SYS_NES = 0, SYS_SNES = 1, SYS_GB2P = 2, SYS_ARCADE = 3, SYS_GBA = 4 };   // SYS_GBA: wireless adapter, not lockstep (SPEC.md 13)
+enum System : uint8_t { SYS_NES = 0, SYS_SNES = 1, SYS_GB2P = 2, SYS_ARCADE = 3, SYS_GBA = 4,   // SYS_GBA: wireless adapter, not lockstep (SPEC.md 13)
+                        SYS_NEOGEO = 5 };
 
 // ---------------------------------------------------------------------------
 // DDR3 mailbox, shared with rtl/netplay.sv of each core
 
 constexpr uint32_t MB_PHYS       = 0x3C000000;   // NES, Game Boy 2P (SPEC.md 11.3) and arcade (12.3)
-constexpr uint32_t MB_PHYS_SNES  = 0x3FC00000;   // SNES (SPEC.md 10.3)
+constexpr uint32_t MB_PHYS_SNES  = 0x3FC00000;   // SNES (SPEC.md 10.3) and Neo Geo (14.3)
 constexpr uint32_t MB_SIZE       = 0x4000;
 
 constexpr uint32_t MB_MAGIC      = 0x0000;
@@ -38,11 +40,13 @@ constexpr uint64_t MAGIC_VALUE   = 0x313030504E53454EULL;   // "NESNP001"
 constexpr uint64_t MAGIC_SNES    = 0x3130504E53454E53ULL;   // "SNESNP01"
 constexpr uint64_t MAGIC_GB2P    = 0x3130504E50324247ULL;   // "GB2PNP01"
 constexpr uint64_t MAGIC_ARCADE  = 0x3130504E44435241ULL;   // "ARCDNP01"
+constexpr uint64_t MAGIC_NEOGEO  = 0x3130504E47454F4EULL;   // "NEOGNP01"
 
-inline uint32_t mailbox_phys(System s) { return s == SYS_SNES ? MB_PHYS_SNES : MB_PHYS; }
+inline uint32_t mailbox_phys(System s) { return s == SYS_SNES || s == SYS_NEOGEO ? MB_PHYS_SNES : MB_PHYS; }
 inline uint64_t mailbox_magic(System s)
 {
-	return s == SYS_SNES ? MAGIC_SNES : s == SYS_GB2P ? MAGIC_GB2P : s == SYS_ARCADE ? MAGIC_ARCADE : MAGIC_VALUE;
+	return s == SYS_SNES ? MAGIC_SNES : s == SYS_GB2P ? MAGIC_GB2P : s == SYS_ARCADE ? MAGIC_ARCADE
+	     : s == SYS_NEOGEO ? MAGIC_NEOGEO : MAGIC_VALUE;
 }
 
 enum FpgaState : uint8_t { FS_IDLE = 0, FS_ARMED = 1, FS_PRIME = 2, FS_RUN = 3, FS_ERROR = 4 };
@@ -54,6 +58,7 @@ struct Status
 	uint8_t  state;
 	uint8_t  error;
 	uint16_t stalls;
+	bool     ran;      // Neo Geo: the machine has run since the FPGA was loaded (SPEC.md 14.2)
 };
 
 inline uint32_t ring_off(uint32_t base, uint32_t frame) { return base + (frame & (MB_RING - 1)) * 8; }
@@ -63,16 +68,18 @@ inline uint32_t ring_off(uint32_t base, uint32_t frame) { return base + (frame &
 constexpr uint32_t CTRL_MAGIC    = 0x4C525443;   // "CTRL"
 
 // join: Game Boy 2P only, CTRL[2] = this MiSTer plays gb2 (rumble, SPEC.md 11.3)
-inline uint64_t ctrl_word(bool enable, bool run, uint8_t session, bool join = false)
+// heartbeat: Neo Geo only, CTRL[31:16], changed all the time while enabled: the
+// core arms only on a moving one and ends a session when it stands (SPEC.md 14.3)
+inline uint64_t ctrl_word(bool enable, bool run, uint8_t session, bool join = false, uint16_t heartbeat = 0)
 {
 	if (!enable) return 0;
-	return (uint64_t)CTRL_MAGIC << 32 | (uint64_t)session << 8 | (join ? 4u : 0u) | (run ? 2u : 0u) | 1u;
+	return (uint64_t)CTRL_MAGIC << 32 | (uint64_t)heartbeat << 16 | (uint64_t)session << 8 | (join ? 4u : 0u) | (run ? 2u : 0u) | 1u;
 }
 
 // INPUT[f]: both 32-bit halves carry the frame tag and session, so a torn
 // 64-bit store is never mistaken for a valid entry.
 //   NES, GB2P: {f[15:0], sess[7:0], joy[7:0]}     SNES, arcade: {f[11:0], sess[7:0], joy[11:0]}
-inline bool joy12(System s) { return s == SYS_SNES || s == SYS_ARCADE; }
+inline bool joy12(System s) { return s == SYS_SNES || s == SYS_ARCADE || s == SYS_NEOGEO; }
 inline uint32_t entry_tag(System s, uint32_t frame, uint8_t session)
 {
 	return joy12(s) ? (frame & 0xFFF) << 20 | (uint32_t)session << 12
@@ -147,6 +154,17 @@ struct SnesSettings
 
 uint32_t pack_settings(const SnesSettings &s);
 
+// The Neo Geo core's settings that change emulation (SPEC.md 14)
+struct NeoSettings
+{
+	uint8_t sys_type;      // status [1] System Type: 0 Console (AES), 1 Arcade (MVS)
+	uint8_t video;         // status [3] Video Mode: 0 NTSC, 1 PAL
+	uint8_t bios_orig;     // status [22] BIOS: 0 UniBIOS, 1 Original
+	uint8_t dips;          // status [9:7] DIP switches (MVS)
+};
+
+uint32_t pack_settings(const NeoSettings &s);
+
 // Why a session cannot start, or 0 if it can. Same codes go into HELLO_ACK.
 enum Reject : uint8_t
 {
@@ -164,6 +182,7 @@ enum Reject : uint8_t
 	REJ_CHIP,          // SNES: MSU-1, BS-X, a real-time clock or the SPC player
 	REJ_OTHER_SYSTEM,  // the peer runs another console
 	REJ_NVRAM,         // arcade: a game with NVRAM (SPEC.md 12.4)
+	REJ_BIOS,          // Neo Geo: a different BIOS (SPEC.md 14)
 };
 
 const char *reject_text(uint8_t r);
@@ -178,6 +197,8 @@ uint8_t check_local(const SnesSettings &s, uint8_t rom_ok, uint8_t delay);
 uint8_t check_local(const GbSettings &s, uint8_t rom_ok, uint8_t delay);
 // Arcade: rom_ok 0 = supported, 1 = the game has NVRAM (REJ_NVRAM)
 uint8_t check_local_arcade(uint8_t rom_ok, uint8_t delay);
+// Neo Geo: rom_ok 0 = a cartridge, 1 = a CD (REJ_SYSTEM)
+uint8_t check_local_neogeo(uint8_t rom_ok, uint8_t delay);
 
 // rom_region from the iNES header: 0 NTSC, 1 PAL, 2 Dendy/multi, 3 Vs. or not iNES.
 uint8_t rom_region_from_header(const uint8_t *hdr, size_t len, const char *ext);
@@ -197,7 +218,8 @@ constexpr uint8_t  PROTO_VERSION_ARCADE = 4;     // arcade: version 3 + dip
 constexpr uint8_t  PROTO_VERSION_MAX = PROTO_VERSION_ARCADE;
 inline uint8_t proto_version(System s)
 {
-	return s == SYS_SNES ? PROTO_VERSION_SNES : s == SYS_GB2P ? PROTO_VERSION_GB2P : s == SYS_ARCADE ? PROTO_VERSION_ARCADE : PROTO_VERSION;
+	return s == SYS_SNES ? PROTO_VERSION_SNES : s == SYS_GB2P ? PROTO_VERSION_GB2P
+	     : s == SYS_ARCADE || s == SYS_NEOGEO ? PROTO_VERSION_ARCADE : PROTO_VERSION;
 }
 // 16-bit input samples on the wire (all but NES; arcade uses 12 bits)
 inline bool wide_input(System s) { return s != SYS_NES; }
