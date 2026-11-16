@@ -64,11 +64,17 @@ static std::vector<uint8_t> frame(uint8_t tag, int len, const uint8_t *src = 0)
 	return f;
 }
 
-// the core stages a frame and publishes the sequence last
+// the core stages frame 'seq' in slot seq % 8 (length, then data) and only
+// then publishes the sequence (ne2000_core.v, Fix B: BG_WRITE_TX_SEQ_REQ)
+static void core_stage(uint16_t seq, const std::vector<uint8_t> &f)
+{
+	uint32_t slot = seq & 7;
+	memcpy(window + OFF_TX_SLOT_DATA + slot * TX_SLOT_BYTES, f.data(), f.size());
+	set16(OFF_TX_SLOT_LEN + slot * 2, (uint16_t)f.size());
+}
 static void core_tx(uint16_t seq, const std::vector<uint8_t> &f)
 {
-	memcpy(window + OFF_TX_BUFFER, f.data(), f.size());
-	set16(OFF_TX_REQ_LEN, (uint16_t)f.size());
+	core_stage(seq, f);
 	set16(OFF_TX_REQ_SEQ, seq);
 }
 
@@ -105,7 +111,7 @@ int main()
 	CHECK(opens == 1 && open_iface == "eth0" && promisc_seen == 1, "open %d %s %d", opens, open_iface.c_str(), promisc_seen);
 	CHECK(filters == 1 && !memcmp(filter_mac, card_mac, 6), "MAC filter not set to the card's address");
 
-	// ---- transmit: sent once, acked after the send, not again for the same sequence
+	// ---- transmit: sent once, from its slot, not again for the same sequence
 	std::vector<uint8_t> f2 = frame(0x22, 1514);
 	core_tx(2, f2);
 	ne2000_poll();
@@ -113,14 +119,34 @@ int main()
 	CHECK(sent.size() == 1 && sent[0] == f2, "TX: %zu frames sent", sent.size());
 	CHECK(w16(OFF_TX_DONE_SEQ) == 2, "TX done %u", w16(OFF_TX_DONE_SEQ));
 
-	// a nonsense length is never acked (the guest would take it as sent)
-	set16(OFF_TX_REQ_LEN, 4000);
-	set16(OFF_TX_REQ_SEQ, 3);
+	// ---- several staged between two passes: all sent, in order, from their slots
+	std::vector<uint8_t> f3 = frame(0x33, 64), f4 = frame(0x34, 300), f5 = frame(0x35, 60);
+	core_stage(3, f3); core_stage(4, f4); core_tx(5, f5);
 	ne2000_poll();
-	CHECK(w16(OFF_TX_DONE_SEQ) == 2 && sent.size() == 1, "bad length acked or sent");
-	core_tx(3, frame(0x33, 64));
+	CHECK(sent.size() == 4 && sent[1] == f3 && sent[2] == f4 && sent[3] == f5, "queued TX: %zu sent", sent.size());
+	CHECK(w16(OFF_TX_DONE_SEQ) == 5, "TX done %u", w16(OFF_TX_DONE_SEQ));
+
+	// a slot with a length no frame has is not sent, and the ring goes on past it
+	core_stage(6, frame(0x36, 60));
+	set16(OFF_TX_SLOT_LEN + 6 * 2, 4000);
+	core_tx(7, frame(0x37, 60));
 	ne2000_poll();
-	CHECK(w16(OFF_TX_DONE_SEQ) == 3 && sent.size() == 2, "the retried request did not go");
+	CHECK(sent.size() == 5 && sent[4][20] == 0x37 && w16(OFF_TX_DONE_SEQ) == 7, "bad length: %zu sent, done %u", sent.size(), w16(OFF_TX_DONE_SEQ));
+
+	// lapped: 12 staged since the last pass, only the 8 newest are still there
+	for (uint16_t q = 8; q <= 19; q++) core_stage(q, frame((uint8_t)q, 60));
+	set16(OFF_TX_REQ_SEQ, 19);
+	ne2000_poll();
+	CHECK(sent.size() == 13 && sent[5][20] == 12 && sent[12][20] == 19, "lapped: %zu sent, first %u", sent.size(), sent.size() > 5 ? sent[5][20] : 0);
+
+	// the sequence goes 0xFFFF -> 1 (0 is never used): 0xFFFE, 0xFFFF, 1, 2 in order
+	last_tx_seq = 0xFFFD;
+	core_stage(0xFFFE, frame(0xA1, 60)); core_stage(0xFFFF, frame(0xA2, 60)); core_stage(1, frame(0xA3, 60)); core_tx(2, frame(0xA4, 60));
+	size_t before = sent.size();
+	ne2000_poll();
+	CHECK(sent.size() == before + 4 && sent[before][20] == 0xA1 && sent[before + 2][20] == 0xA3 && sent[before + 3][20] == 0xA4,
+	      "wrap: %zu sent", sent.size() - before);
+	CHECK(w16(OFF_TX_DONE_SEQ) == 2, "wrap: done %u", w16(OFF_TX_DONE_SEQ));
 
 	// ---- receive: slots in order, the length before the tail, our own echo and runts dropped
 	wire_in.push_back(frame(0x41, 60));

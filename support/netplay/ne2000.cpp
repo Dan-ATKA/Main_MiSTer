@@ -12,9 +12,15 @@
 // 16-bit values are little-endian and a 32-bit value is {word+2, word}, so
 // plain little-endian access on the ARM matches both.
 //
-// Transmit: the core puts the frame at TX_BUFFER, its length at TX_REQ_LEN and
-// then a new TX_REQ_SEQ; Main sends it and only then copies the sequence to
-// TX_DONE_SEQ (the guest's transmit completes on that).
+// Transmit: a ring of 8 slots. The core stages frame number S (1..65535, then
+// 1 again: 0 is never used) in slot S % 8 (its length at TX_SLOT_LEN + 2*slot,
+// the frame at TX_SLOT_DATA + 1536*slot) and then publishes TX_REQ_SEQ = S. It
+// does not wait for Main (the guest's transmit completes once the frame is
+// staged), so Main sends every sequence from the last it sent up to TX_REQ_SEQ
+// and writes the last one to TX_DONE_SEQ. More than 8 behind, the oldest were
+// overwritten: Main goes on from the 8 newest. (The single buffer at 0x2000
+// with its length at 0x2C02, which the PR's ne2000d.py still reads, is the
+// core's old contract: it stays empty.)
 // Receive: a ring of 16 slots of 1536 bytes; the core owns HEAD, Main owns
 // TAIL and writes the frame and its length before it advances TAIL.
 
@@ -44,16 +50,18 @@ extern int  a2065_mode_available(int mode);
 #define OFF_STATUS       0x1052
 #define OFF_HEARTBEAT    0x1088
 #define OFF_SIGNATURE    0x108C
-#define OFF_TX_BUFFER    0x2000
-#define OFF_TX_REQ_LEN   0x2C02
 #define OFF_RX_HEAD      0x2C04
 #define OFF_RX_TAIL      0x2C06
 #define OFF_TX_REQ_SEQ   0x2C08
 #define OFF_TX_DONE_SEQ  0x2C0A
 #define OFF_RX_LEN       0x2C20      // 16 x u16, by slot
+#define OFF_TX_SLOT_LEN  0x2C40      // 8 x u16, by slot
+#define OFF_TX_SLOT_DATA 0x3000      // 8 x 1536 bytes
 #define OFF_RX_DATA      0x9000      // 16 x 1536 bytes
 
 #define RX_SLOTS         16
+#define TX_SLOTS         8
+#define TX_SLOT_BYTES    0x600
 #define RX_SLOT_BYTES    0x600
 #define FLAG_RX_AVAIL    0x04        // Main's bit in the low byte of FLAGS
 #define SIGNATURE        0xCAFEBABEu
@@ -192,24 +200,46 @@ void ne2000_stop(void)
 	printf("[ne2000] stopped\n");
 }
 
+static inline uint16_t seq_next(uint16_t s) { return s == 0xFFFF ? 1 : s + 1; }
+static inline uint16_t seq_prev(uint16_t s) { return s <= 1 ? 0xFFFF : s - 1; }
+
+// how many frames from the one after 'from' up to 'to' (0 is skipped)
+static uint32_t seq_steps(uint16_t from, uint16_t to)
+{
+	uint32_t n = (uint16_t)(to - from);
+	if (from > to && from != 0) n--;          // passed 0xFFFF -> 1
+	return n;
+}
+
 static void poll_tx(void)
 {
-	uint16_t seq = rd16(OFF_TX_REQ_SEQ);
-	if (seq == last_tx_seq || seq == 0) return;
+	uint16_t req = rd16(OFF_TX_REQ_SEQ);
+	if (req == 0 || req == last_tx_seq) return;
 
-	int len = rd16(OFF_TX_REQ_LEN);
-	if (len <= 0 || len > MAX_FRAME) return;      // never ack nonsense: the guest would take it as sent
-
-	if (link_open)
+	if (seq_steps(last_tx_seq, req) > TX_SLOTS)
 	{
-		static uint8_t frame[MAX_FRAME];
-		memcpy(frame, (const void *)(win + OFF_TX_BUFFER), len);
-		ethernet_send(frame, len);
+		// the core lapped Main: the older frames are gone
+		uint16_t s = req;
+		for (int i = 0; i < TX_SLOTS; i++) s = seq_prev(s);
+		last_tx_seq = s;
 	}
-	// with no link the frame is dropped, as a card with no cable does
+
+	static uint8_t frame[TX_SLOT_BYTES];
+	while (last_tx_seq != req)
+	{
+		uint16_t s = seq_next(last_tx_seq);
+		uint32_t slot = s & (TX_SLOTS - 1);
+		int len = rd16(OFF_TX_SLOT_LEN + slot * 2);
+		// with no link, or a length no frame has, the frame goes nowhere (a card with no cable)
+		if (link_open && len >= 14 && len <= TX_SLOT_BYTES)
+		{
+			memcpy(frame, (const void *)(win + OFF_TX_SLOT_DATA + slot * TX_SLOT_BYTES), len);
+			ethernet_send(frame, len);
+		}
+		last_tx_seq = s;
+	}
 	__sync_synchronize();
-	wr16(OFF_TX_DONE_SEQ, seq);
-	last_tx_seq = seq;
+	wr16(OFF_TX_DONE_SEQ, last_tx_seq);
 }
 
 static void poll_rx(void)
