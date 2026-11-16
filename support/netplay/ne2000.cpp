@@ -200,6 +200,22 @@ void ne2000_stop(void)
 	printf("[ne2000] stopped\n");
 }
 
+// The card's address is whatever the guest's driver uses, not always the one
+// Main published: the core fetches that from DDR3 in the background after a
+// reset, and a DOS driver reads the PROM right after resetting the card, before
+// the fetch is done, and programs the card with the built-in address (seen on
+// hardware: DHCP went out from 52:54:05:04:03:02 and the replies to it were
+// filtered away). So Main takes the source address of the guest's frames as the
+// card's: the filter on eth0 and the echo check follow it.
+static void follow_guest_mac(const uint8_t *src)
+{
+	if ((src[0] & 1) || !memcmp(src, mac, 6)) return;    // a group address is no card's, or no change
+	memcpy(mac, src, 6);
+	if (link_open && cur_mode == MODE_ETH0) ethernet_set_mac_filter(mac);
+	printf("[ne2000] the guest uses MAC %02X:%02X:%02X:%02X:%02X:%02X\n",
+	       mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
 static inline uint16_t seq_next(uint16_t s) { return s == 0xFFFF ? 1 : s + 1; }
 static inline uint16_t seq_prev(uint16_t s) { return s <= 1 ? 0xFFFF : s - 1; }
 
@@ -234,6 +250,7 @@ static void poll_tx(void)
 		if (link_open && len >= 14 && len <= TX_SLOT_BYTES)
 		{
 			memcpy(frame, (const void *)(win + OFF_TX_SLOT_DATA + slot * TX_SLOT_BYTES), len);
+			follow_guest_mac(frame + 6);
 			ethernet_send(frame, len);
 		}
 		last_tx_seq = s;

@@ -148,6 +148,22 @@ int main()
 	      "wrap: %zu sent", sent.size() - before);
 	CHECK(w16(OFF_TX_DONE_SEQ) == 2, "wrap: done %u", w16(OFF_TX_DONE_SEQ));
 
+	// ---- the guest's driver uses another address (the card's built-in one): the
+	//      eth0 filter and the echo check follow the source of its frames
+	static const uint8_t builtin[6] = { 0x52, 0x54, 0x05, 0x04, 0x03, 0x02 };
+	int filters_before = filters;
+	core_tx(3, frame(0x38, 304, builtin));
+	ne2000_poll();
+	CHECK(filters == filters_before + 1 && !memcmp(filter_mac, builtin, 6), "filter did not follow the guest's MAC");
+	core_tx(4, frame(0x39, 60, builtin));
+	ne2000_poll();
+	CHECK(filters == filters_before + 1, "filter set again for the same address");
+	memcpy(card_mac, builtin, 6);
+	static const uint8_t group[6] = { 0x01, 0x00, 0x5E, 0, 0, 1 };
+	core_tx(5, frame(0x3A, 60, group));
+	ne2000_poll();
+	CHECK(!memcmp(filter_mac, builtin, 6), "a group source address was taken as the card's");
+
 	// ---- receive: slots in order, the length before the tail, our own echo and runts dropped
 	wire_in.push_back(frame(0x41, 60));
 	wire_in.push_back(frame(0x42, 60, card_mac));     // our own transmit, echoed
