@@ -8,8 +8,9 @@ ENGINE   := ../netplay_proto.cpp ../netplay_session.cpp
 HDRS     := ../netplay_proto.h ../netplay_session.h fake_fpga.h
 
 .PHONY: test clean
-test: test_netplay test_rfu test_rfu_link udp_harness
+test: test_netplay test_rfu test_rfu_link test_ne2000 udp_harness
 	./test_netplay
+	./test_ne2000
 	./test_rfu
 	./test_rfu_link
 	./run_udp_test.sh
@@ -55,6 +56,9 @@ test: test_netplay test_rfu test_rfu_link udp_harness
 	  NP_SYSTEM=neogeo NP_SERVER_BIN=$$srv NP_AUTOJOIN=1 NP_OSD=1 NP_NEO_RAN=1 ./run_udp_test.sh; \
 	else echo "SKIP udp (server): build it with server/build.sh"; fi
 
+test_ne2000: test_ne2000.cpp ../ne2000.cpp ../ne2000.h
+	$(CXX) $(CXXFLAGS) -o $@ test_ne2000.cpp
+
 test_netplay: $(ENGINE) test_netplay.cpp $(HDRS)
 	$(CXX) $(CXXFLAGS) -o $@ $(ENGINE) test_netplay.cpp
 
@@ -75,4 +79,4 @@ udp_harness: $(ENGINE) $(RFU) ../netplay.cpp ../netplay.h udp_harness.cpp $(HDRS
 	  -o $@ $(ENGINE) $(RFU) ../netplay.cpp udp_harness.cpp md5.o -lpthread
 
 clean:
-	rm -f test_netplay test_rfu test_rfu_link udp_harness md5.o
+	rm -f test_netplay test_rfu test_rfu_link test_ne2000 udp_harness md5.o

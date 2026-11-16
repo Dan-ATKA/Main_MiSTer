@@ -49,6 +49,7 @@
 #include "../../fpga_io.h"
 
 #include "netplay.h"
+#include "ne2000.h"
 #include "netplay_proto.h"
 #include "netplay_session.h"
 
@@ -2755,6 +2756,7 @@ static void start_thread()
 // option can still host (port 7845, delay 2); Join needs its peer=.
 void netplay_start(void)
 {
+	if (is_x86()) ne2000_start();      // ao486's network card: the window before the core leaves reset (SPEC 15)
 	int sys = netplay_system();
 	if (thread_running || sys < 0) return;
 	core_sys = (System)sys;
@@ -2780,6 +2782,7 @@ void netplay_start(void)
 
 void netplay_stop(void)
 {
+	ne2000_stop();
 	core_armed = false;
 	gb_boot.clear();                    // the next core starts without them
 	arc_xml.clear();
@@ -2793,6 +2796,7 @@ void netplay_stop(void)
 
 void netplay_poll(void)
 {
+	ne2000_poll();
 	// The main menu keeps the arcade rooms in _Arcade/_Netplay up to date
 	// (SPEC.md 12.5), so a player sees them before loading any MRA. Loading
 	// one stops it (netplay_stop() on the core change; the folder stays).

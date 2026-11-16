@@ -53,6 +53,11 @@ char *user_io_get_core_path(const char *, int) { static char p[] = "games/NES", 
 char is_arcade() { return arcade; }
 static bool menu_mode = false;              // NP_MENU: the join starts in the main menu
 char is_menu() { return menu_mode; }
+char is_x86() { return 0; }
+// ao486's network card (ne2000.cpp) has its own test, test_ne2000
+void ne2000_start() {}
+void ne2000_stop() {}
+void ne2000_poll() {}
 
 sw_struct *arcade_sw() { return &sw; }
 void arcade_sw_send()
