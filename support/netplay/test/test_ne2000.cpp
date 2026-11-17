@@ -86,8 +86,8 @@ int main()
 	CHECK(core32(OFF_SIGNATURE) == 0xCAFEBABE, "signature %08X", core32(OFF_SIGNATURE));
 	CHECK(w16(OFF_RX_HEAD) == 0 && w16(OFF_RX_TAIL) == 0 && w16(OFF_TX_REQ_SEQ) == 0, "window not cleared");
 	CHECK(window[0x8000] == 0 && window[0xFFFF] == 0, "window not cleared to the end");
-	CHECK(window[OFF_MAC] == 0x52 && window[OFF_MAC + 1] == 0x54 && window[OFF_MAC + 2] == 0x05 && window[OFF_MAC + 3] == 0x04,
-	      "MAC prefix %02X:%02X:%02X:%02X", window[OFF_MAC], window[OFF_MAC + 1], window[OFF_MAC + 2], window[OFF_MAC + 3]);
+	CHECK(window[OFF_MAC] == 0x52 && window[OFF_MAC + 1] == 0x54 && window[OFF_MAC + 2] == 0x05,
+	      "MAC prefix %02X:%02X:%02X", window[OFF_MAC], window[OFF_MAC + 1], window[OFF_MAC + 2]);
 	CHECK(!(window[OFF_MAC] & 1) && (window[OFF_MAC] & 2), "the core adopts only a unicast, locally administered MAC");
 	uint8_t card_mac[6];
 	memcpy(card_mac, window + OFF_MAC, 6);
@@ -200,6 +200,51 @@ int main()
 	int closes_before = closes;
 	ne2000_poll();
 	CHECK(closes == closes_before + 1, "Network Off did not close the link");
+
+	// ---- the netplay room: frames go to the netplay thread's queue, not the wire
+	st_enable = 1; st_mode = 0;
+	ne2000_poll();                                     // eth0 again
+	int closes_room = closes;
+	size_t sent_room = sent.size();
+	ne2000_room(true);
+	ne2000_poll();
+	CHECK(closes == closes_room + 1, "the room did not close the MiSTer's link");
+	uint16_t q = last_tx_seq;
+	std::vector<uint8_t> r1 = frame(0x61, 100, card_mac), r2 = frame(0x62, 1514, card_mac);
+	q = seq_next(q); core_stage(q, r1);
+	q = seq_next(q); core_tx(q, r2);
+	ne2000_poll();
+	uint8_t got[1600]; size_t glen = 0;
+	CHECK(sent.size() == sent_room, "a room frame went to the wire");
+	CHECK(ne2000_room_take(got, sizeof(got), &glen) && glen == 100 && got[50] == 0x61, "room TX 1: %zu", glen);
+	CHECK(ne2000_room_take(got, sizeof(got), &glen) && glen == 1514 && got[1000] == 0x62, "room TX 2: %zu", glen);
+	CHECK(!ne2000_room_take(got, sizeof(got), &glen), "room TX: more than was sent");
+
+	// from the room into the card's ring; what does not fit waits in the queue
+	set16(OFF_RX_HEAD, w16(OFF_RX_TAIL));             // the core has taken everything
+	uint16_t t0 = w16(OFF_RX_TAIL);
+	for (int i = 0; i < 20; i++) { std::vector<uint8_t> f = frame((uint8_t)(0x80 + i), 70); ne2000_room_give(f.data(), f.size()); }
+	std::vector<uint8_t> runt(8, 0);
+	ne2000_room_give(runt.data(), runt.size());       // not a frame: never queued
+	ne2000_poll();
+	CHECK((uint16_t)((w16(OFF_RX_TAIL) - t0) & 15) == 15, "room RX: %u in the ring", (unsigned)((w16(OFF_RX_TAIL) - t0) & 15));
+	set16(OFF_RX_HEAD, w16(OFF_RX_TAIL));             // taken
+	ne2000_poll();
+	CHECK((uint16_t)((w16(OFF_RX_TAIL) - t0) & 15) == 4, "room RX: the 5 left in the queue did not follow (%u)", (unsigned)((w16(OFF_RX_TAIL) - t0) & 15));
+	uint32_t last = (w16(OFF_RX_TAIL) - 1) & 15;
+	CHECK(window[OFF_RX_DATA + last * RX_SLOT_BYTES + 30] == 0x80 + 19, "room RX: the last frame is not the 20th");
+
+	// the queue to the thread is bounded: the oldest go
+	for (int i = 0; i < 70; i++) { q = seq_next(q); core_tx(q, frame((uint8_t)i, 60, card_mac)); ne2000_poll(); }
+	int n = 0; uint8_t first = 0;
+	while (ne2000_room_take(got, sizeof(got), &glen)) { if (!n) first = got[30]; n++; }
+	CHECK(n == 64 && first == 6, "bounded queue: %d frames, first %u", n, first);
+
+	// out of the room: the MiSTer's link again
+	int opens_room = opens;
+	ne2000_room(false);
+	ne2000_poll();
+	CHECK(opens == opens_room + 1 && open_iface == "eth0", "leaving the room did not reopen eth0");
 
 	// ---- another core: the signature is withdrawn
 	ne2000_stop();

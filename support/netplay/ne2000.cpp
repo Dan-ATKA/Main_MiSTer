@@ -27,6 +27,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
+#include <mutex>
+#include <deque>
+#include <vector>
 
 #include "../../user_io.h"
 #include "../../shmem.h"
@@ -75,6 +78,7 @@ extern int  a2065_mode_available(int mode);
 #define MODE_ETH1        2
 #define MODE_MACVLAN     3
 #define MODE_TAP         4
+#define MODE_ROOM        5           // Netplay Host/Join: the frames go to the room (SPEC 15.4)
 
 #define MACVLAN_NAME     "ne2k0"
 
@@ -88,12 +92,19 @@ static uint16_t last_tx_seq = 0;
 static uint16_t last_status = 0;
 static uint8_t  mac[6];
 
+// the room's queues (main thread <-> netplay thread)
+static const size_t ROOM_QUEUE = 64;
+static std::mutex room_mtx;
+static std::deque<std::vector<uint8_t>> room_out, room_in;
+static bool room_on = false;      // main thread
+
 static inline uint16_t rd16(uint32_t off) { return *(volatile uint16_t *)(win + off); }
 static inline void wr16(uint32_t off, uint16_t v) { *(volatile uint16_t *)(win + off) = v; }
 static inline void wr32(uint32_t off, uint32_t v) { *(volatile uint32_t *)(win + off) = v; }
 
-// 52:54:05:04 (unicast, locally administered: the card's own prefix) and the
-// last two bytes of eth0's address, so two MiSTers on one LAN differ.
+// 52:54:05 (unicast, locally administered: the card's own prefix) and the last
+// three bytes of eth0's address, so two MiSTers on one LAN, or in one room,
+// differ. eth0's address exists also when the MiSTer is on WiFi.
 static void make_mac(void)
 {
 	static const uint8_t def[6] = { 0x52, 0x54, 0x05, 0x04, 0x03, 0x02 };
@@ -103,6 +114,7 @@ static void make_mac(void)
 	unsigned int b[6];
 	if (fscanf(f, "%x:%x:%x:%x:%x:%x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6)
 	{
+		mac[3] = (uint8_t)b[3];
 		mac[4] = (uint8_t)b[4];
 		mac[5] = (uint8_t)b[5];
 	}
@@ -156,6 +168,7 @@ static void open_link(int mode)
 static int mode_from_status(void)
 {
 	if (!user_io_status_get("[66]")) return MODE_OFF;
+	if (room_on) return MODE_ROOM;
 	int mode = (int)user_io_status_get("[65:64]") + 1;
 	if (!a2065_mode_available(mode)) return MODE_OFF;
 	return mode;
@@ -196,6 +209,7 @@ void ne2000_stop(void)
 	if (!running) return;
 	running = 0;
 	close_link();
+	ne2000_room(false);
 	if (win) wr32(OFF_SIGNATURE, 0);
 	printf("[ne2000] stopped\n");
 }
@@ -247,16 +261,39 @@ static void poll_tx(void)
 		uint32_t slot = s & (TX_SLOTS - 1);
 		int len = rd16(OFF_TX_SLOT_LEN + slot * 2);
 		// with no link, or a length no frame has, the frame goes nowhere (a card with no cable)
-		if (link_open && len >= 14 && len <= TX_SLOT_BYTES)
+		if (len >= 14 && len <= TX_SLOT_BYTES && (link_open || cur_mode == MODE_ROOM))
 		{
 			memcpy(frame, (const void *)(win + OFF_TX_SLOT_DATA + slot * TX_SLOT_BYTES), len);
 			follow_guest_mac(frame + 6);
-			ethernet_send(frame, len);
+			if (cur_mode == MODE_ROOM)
+			{
+				std::lock_guard<std::mutex> g(room_mtx);
+				if (room_out.size() >= ROOM_QUEUE) room_out.pop_front();   // the thread is behind: the oldest goes
+				room_out.push_back(std::vector<uint8_t>(frame, frame + len));
+			}
+			else ethernet_send(frame, len);
 		}
 		last_tx_seq = s;
 	}
 	__sync_synchronize();
 	wr16(OFF_TX_DONE_SEQ, last_tx_seq);
+}
+
+// a frame into the card's RX ring: false when the ring is full
+static bool ring_put(const uint8_t *frame, int len)
+{
+	uint16_t head = rd16(OFF_RX_HEAD) & (RX_SLOTS - 1);
+	uint16_t tail = rd16(OFF_RX_TAIL) & (RX_SLOTS - 1);
+	uint16_t next = (tail + 1) & (RX_SLOTS - 1);
+	if (next == head) return false;
+
+	if (len > RX_SLOT_BYTES) len = RX_SLOT_BYTES;
+	memcpy((void *)(win + OFF_RX_DATA + tail * RX_SLOT_BYTES), frame, len);
+	wr16(OFF_RX_LEN + tail * 2, (uint16_t)len);
+	__sync_synchronize();
+	wr16(OFF_RX_TAIL, next);                     // only now is the slot the core's
+	win[OFF_FLAGS] = win[OFF_FLAGS] | FLAG_RX_AVAIL;
+	return true;
 }
 
 static void poll_rx(void)
@@ -271,19 +308,50 @@ static void poll_rx(void)
 		if (len <= 0) break;
 		if (len < 14) continue;
 		if (!memcmp(frame + 6, mac, 6)) continue;  // our own transmit, echoed by AF_PACKET
-
-		uint16_t head = rd16(OFF_RX_HEAD) & (RX_SLOTS - 1);
-		uint16_t tail = rd16(OFF_RX_TAIL) & (RX_SLOTS - 1);
-		uint16_t next = (tail + 1) & (RX_SLOTS - 1);
-		if (next == head) continue;                  // ring full: the guest is behind
-
-		if (len > RX_SLOT_BYTES) len = RX_SLOT_BYTES;
-		memcpy((void *)(win + OFF_RX_DATA + tail * RX_SLOT_BYTES), frame, len);
-		wr16(OFF_RX_LEN + tail * 2, (uint16_t)len);
-		__sync_synchronize();
-		wr16(OFF_RX_TAIL, next);                     // only now is the slot the core's
-		win[OFF_FLAGS] = win[OFF_FLAGS] | FLAG_RX_AVAIL;
+		ring_put(frame, len);                        // ring full: the guest is behind, the frame goes
 	}
+}
+
+// the room's frames for the card, while the ring has room (the queue holds the rest)
+static void poll_room_rx(void)
+{
+	std::lock_guard<std::mutex> g(room_mtx);
+	while (!room_in.empty())
+	{
+		const std::vector<uint8_t> &f = room_in.front();
+		if (!ring_put(f.data(), (int)f.size())) break;
+		room_in.pop_front();
+	}
+}
+
+void ne2000_room(bool on)
+{
+	if (on == room_on) return;
+	room_on = on;
+	std::lock_guard<std::mutex> g(room_mtx);
+	room_out.clear();
+	room_in.clear();
+	printf("[ne2000] %s\n", on ? "frames go to the netplay room" : "frames go to the MiSTer's network");
+}
+
+bool ne2000_room_take(uint8_t *buf, size_t cap, size_t *len)
+{
+	std::lock_guard<std::mutex> g(room_mtx);
+	if (room_out.empty()) return false;
+	const std::vector<uint8_t> &f = room_out.front();
+	size_t n = f.size() < cap ? f.size() : cap;
+	memcpy(buf, f.data(), n);
+	*len = n;
+	room_out.pop_front();
+	return true;
+}
+
+void ne2000_room_give(const uint8_t *frame, size_t len)
+{
+	if (len < 14 || len > MAX_FRAME) return;
+	std::lock_guard<std::mutex> g(room_mtx);
+	if (room_in.size() >= ROOM_QUEUE) room_in.pop_front();
+	room_in.push_back(std::vector<uint8_t>(frame, frame + len));
 }
 
 void ne2000_poll(void)
@@ -296,12 +364,13 @@ void ne2000_poll(void)
 	if (mode != cur_mode)
 	{
 		cur_mode = mode;
-		if (mode == MODE_OFF) close_link();
+		if (mode == MODE_OFF || mode == MODE_ROOM) close_link();
 		else open_link(mode);
 	}
 
 	poll_tx();
 	if (link_open) poll_rx();
+	if (cur_mode == MODE_ROOM) poll_room_rx();
 
 	uint16_t st = rd16(OFF_STATUS);
 	if ((st & ST_COMM_OK) != (last_status & ST_COMM_OK))

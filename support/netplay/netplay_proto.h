@@ -19,7 +19,7 @@ namespace netplay {
 // own system byte (SPEC.md 14).
 
 enum System : uint8_t { SYS_NES = 0, SYS_SNES = 1, SYS_GB2P = 2, SYS_ARCADE = 3, SYS_GBA = 4,   // SYS_GBA: wireless adapter, not lockstep (SPEC.md 13)
-                        SYS_NEOGEO = 5 };
+                        SYS_NEOGEO = 5, SYS_AO486 = 6 };   // SYS_AO486: the network card in a room, not lockstep (SPEC.md 15.4)
 
 // ---------------------------------------------------------------------------
 // DDR3 mailbox, shared with rtl/netplay.sv of each core

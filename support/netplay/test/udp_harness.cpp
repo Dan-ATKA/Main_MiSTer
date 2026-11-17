@@ -7,6 +7,8 @@
 // Prints "RESULT frames=<n> digest=<hash of every input seen>" on success.
 // run_udp_test.sh starts a host and a join and compares the digests.
 
+#include <mutex>
+#include <deque>
 #include <thread>
 #include <atomic>
 #include <stdio.h>
@@ -34,7 +36,7 @@ static std::string workdir;
 static int         reloads = 0;
 // NP_SYSTEM=snes: the SNES core (SPEC.md 10); NP_SYSTEM=gb2p: Game Boy 2P (SPEC.md 11);
 // NP_SYSTEM=arcade: a jtframe arcade core loaded from an MRA (SPEC.md 12); else NES
-static bool        snes = false, gb2p = false, arcade = false, gba = false, neogeo = false;
+static bool        snes = false, gb2p = false, arcade = false, gba = false, neogeo = false, ao486 = false;
 static uint64_t    gba_mb[0x1000 / 8];      // GBA: the wireless adapter's mailbox (gba_rfu.sv's side is faked below)
 static sw_struct   sw;                      // arcade: the DIP switches as mra_loader keeps them
 static std::string dip_sends;               // arcade: what went to the core, in order
@@ -48,16 +50,31 @@ static int         spi_cmd = -1, spi_words = 0;
 // --- stubs for the MiSTer functions netplay.cpp uses ------------------------
 
 // arcade: the MRA's set name, and with orig the core's own name (as Main has them)
-char *user_io_get_core_name(int orig) { static char n[] = "NES", sn[] = "SNES", g[] = "GAMEBOY2P", a[] = "bublboblr", ao[] = "JTBUBL", ga[] = "GBA", ng[] = "NEOGEO"; return neogeo ? ng : gba ? ga : arcade ? (orig ? ao : a) : gb2p ? g : snes ? sn : n; }
+char *user_io_get_core_name(int orig) { static char n[] = "NES", sn[] = "SNES", g[] = "GAMEBOY2P", a[] = "bublboblr", ao[] = "JTBUBL", ga[] = "GBA", ng[] = "NEOGEO", pc[] = "AO486"; return ao486 ? pc : neogeo ? ng : gba ? ga : arcade ? (orig ? ao : a) : gb2p ? g : snes ? sn : n; }
 char *user_io_get_core_path(const char *, int) { static char p[] = "games/NES", sp[] = "games/SNES", g[] = "games/GAMEBOY2P", ga[] = "games/GBA"; return gba ? ga : gb2p ? g : snes ? sp : p; }
 char is_arcade() { return arcade; }
 static bool menu_mode = false;              // NP_MENU: the join starts in the main menu
 char is_menu() { return menu_mode; }
-char is_x86() { return 0; }
-// ao486's network card (ne2000.cpp) has its own test, test_ne2000
+char is_x86() { return ao486; }
+// ao486's network card: the window has its own test (test_ne2000); here the
+// card is two queues, the frames it sends and the frames it got (SPEC.md 15.4)
+static std::mutex card_mtx;
+static std::deque<std::vector<uint8_t>> card_out, card_in;
+static bool card_room = false;
 void ne2000_start() {}
 void ne2000_stop() {}
 void ne2000_poll() {}
+void ne2000_room(bool on) { card_room = on; printf("[harness] card %s the room\n", on ? "in" : "out of"); }
+bool ne2000_room_take(uint8_t *buf, size_t cap, size_t *len)
+{
+	std::lock_guard<std::mutex> g(card_mtx);
+	if (card_out.empty()) return false;
+	*len = card_out.front().size() < cap ? card_out.front().size() : cap;
+	memcpy(buf, card_out.front().data(), *len);
+	card_out.pop_front();
+	return true;
+}
+void ne2000_room_give(const uint8_t *f, size_t n) { std::lock_guard<std::mutex> g(card_mtx); card_in.push_back(std::vector<uint8_t>(f, f + n)); }
 
 sw_struct *arcade_sw() { return &sw; }
 void arcade_sw_send()
@@ -86,6 +103,9 @@ char *user_io_get_confstr(int index)
 	// Neo Geo as neogeo.sv's CONF_STR (SPEC.md 14.2)
 	static char nn[] = "NEOGEO", nl[] = "FS1,*,Load ROM set", nnp[] = "oDE,Netplay,netplay.ini,Off,Host,Join";
 	if (neogeo) return index == 0 ? nn : index == 1 ? nl : index == 2 ? nnp : index == 3 ? b : nullptr;
+	// ao486 as ao486.sv's CONF_STR with the network card (SPEC.md 15)
+	static char pn[] = "AO486", pnet[] = "P2O[66],Network,Off,On", pnp[] = "P2O[70:69],Netplay,netplay.ini,Off,Host,Join";
+	if (ao486) return index == 0 ? pn : index == 1 ? pnet : index == 2 ? pnp : index == 3 ? b : nullptr;
 	return index == 0 ? (gb2p ? ga : snes ? sa : a) : index == 1 ? b : nullptr;
 }
 
@@ -95,6 +115,7 @@ static bool osd_visible = false;            // NP_OSD_STEPS: the OSD is open whi
 char user_io_osd_is_visible() { return osd_visible; }
 uint32_t user_io_status_get(const char *opt, int)
 {
+	if (ao486) return !strcmp(opt, "[70:69]") ? osd_netplay : !strcmp(opt, "[66]") ? 1 : 0;   // Network On
 	if (!strcmp(opt, gba || neogeo ? "[46:45]" : arcade ? "[127:126]" : gb2p ? "[47:46]" : snes ? "[59:58]" : "[89:88]")) return osd_netplay;
 	if (arcade || neogeo) return 0;   // Neo Geo: AES, NTSC, UniBIOS, DIPs off
 	if (gb2p) return !strcmp(opt, "[6]") ? status6 : 0;
@@ -142,7 +163,9 @@ const char *getFullPath(const char *name)
 	return buf;
 }
 
-void Info(const char *message, int, int, int, int) { printf("[osd] %s\n", message); fflush(stdout); }
+static std::string osd_log;                 // every OSD message, for the checks
+void Info(const char *message, int, int, int, int) { printf("[osd] %s\n", message); fflush(stdout); osd_log += message; osd_log += "\n"; }
+static bool log_has(const char *text) { return osd_log.find(text) != std::string::npos; }
 
 void *shmem_map(uint32_t phys, uint32_t)
 {
@@ -603,6 +626,103 @@ static int run_gba(bool host)
 	return ok ? 0 : 1;
 }
 
+// ao486's network card in a room (SPEC.md 15.4, T3e): once linked, each side's
+// card sends a frame every 20 ms for 4 s, tagged with the side and a number,
+// and goes on receiving for 6 s more (through the server one side is linked a
+// few seconds after the other); the other side must get most of them, whole,
+// and nothing of its own.
+static std::vector<uint8_t> card_frame(bool host, uint16_t n)
+{
+	std::vector<uint8_t> f(64 + n % 1400);
+	for (size_t i = 0; i < f.size(); i++) f[i] = (uint8_t)(n * 13 + i * (host ? 3 : 5));
+	f[0] = host ? 0xAA : 0xBB;
+	f[1] = (uint8_t)(n >> 8); f[2] = (uint8_t)n;
+	return f;
+}
+static int run_ao486(bool host)
+{
+	netplay_start();
+	bool linked = false;
+	uint64_t t0 = now_ms();
+	while (!linked && now_ms() - t0 < 20000)
+	{
+		netplay_poll();
+		usleep(1000);
+		linked = card_room && log_has("network linked");
+	}
+	int sent = 0, got = 0, bad = 0, mine = 0, per_s[6] = {};
+	uint64_t t_start = now_ms();
+	for (uint64_t t = now_ms(), next = 0; linked && now_ms() - t < 10000; usleep(1000))
+	{
+		netplay_poll();
+		if (now_ms() - t < 4000 && now_ms() >= next)
+		{
+			next = now_ms() + 20;
+			std::lock_guard<std::mutex> g(card_mtx);
+			card_out.push_back(card_frame(host, (uint16_t)sent++));
+		}
+		std::lock_guard<std::mutex> g(card_mtx);
+		while (!card_in.empty())
+		{
+			std::vector<uint8_t> &f = card_in.front();
+			if (f.size() >= 3 && f[0] == (host ? 0xAA : 0xBB)) mine++;
+			else if (f.size() < 3 || f != card_frame(!host, (uint16_t)(f[1] << 8 | f[2]))) bad++;
+			else { got++; per_s[(now_ms() - t_start) / 2000 < 5 ? (now_ms() - t_start) / 2000 : 5]++; }
+			card_in.pop_front();
+		}
+	}
+	// NP_AO486_REPAIR=host|join (with NP_OSD): that side turns Netplay Off and
+	// back, which is a new pairing (through the server: the host opens a new
+	// room); both must find each other again and frames flow (SPEC.md 15.4)
+	int got2 = 0;
+	bool relinked = true;
+	if (const char *rp = getenv("NP_AO486_REPAIR"))
+	{
+		bool me = !strcmp(rp, host ? "host" : "join");
+		uint32_t back = osd_netplay;
+		size_t links0 = 0;
+		for (size_t p = 0; (p = osd_log.find("network linked", p)) != std::string::npos; p++) links0++;
+		if (me)
+		{
+			osd_netplay = 1;                              // Off
+			for (uint64_t t = now_ms(); now_ms() - t < 1000; usleep(1000)) netplay_poll();
+			osd_netplay = back;
+		}
+		relinked = false;
+		int n2 = 0;
+		uint64_t t0 = now_ms(), next = 0, until = t0 + 45000;
+		while (now_ms() < until)
+		{
+			netplay_poll();
+			usleep(1000);
+			size_t links = 0;
+			for (size_t p = 0; (p = osd_log.find("network linked", p)) != std::string::npos; p++) links++;
+			if (!relinked && links > links0) { relinked = true; until = now_ms() + 8000; }
+			if (now_ms() >= next)
+			{
+				next = now_ms() + 50;
+				std::lock_guard<std::mutex> g(card_mtx);
+				card_out.push_back(card_frame(host, (uint16_t)(10000 + n2++)));
+			}
+			std::lock_guard<std::mutex> g(card_mtx);
+			while (!card_in.empty())
+			{
+				std::vector<uint8_t> &f = card_in.front();
+				uint16_t n = f.size() >= 3 ? (uint16_t)(f[1] << 8 | f[2]) : 0;
+				if (f.size() >= 3 && f[0] != (host ? 0xAA : 0xBB) && n >= 10000 && f == card_frame(!host, n)) got2++;
+				card_in.pop_front();
+			}
+		}
+		printf("[harness] ao486 after %s turned Netplay off and on: linked again %d, got %d\n", rp, relinked, got2);
+	}
+	for (uint64_t t = now_ms(); now_ms() - t < 500; usleep(1000)) netplay_poll();
+	netplay_stop();
+	bool ok = linked && got >= 150 && bad == 0 && mine == 0 && relinked && (!getenv("NP_AO486_REPAIR") || got2 >= 40);
+	printf("[harness] ao486: linked %d, sent %d, got %d, damaged %d, own %d (per 2 s %d %d %d %d %d)\n", linked, sent, got, bad, mine, per_s[0], per_s[1], per_s[2], per_s[3], per_s[4]);
+	printf("RESULT frames=0 stalls=0 reloads=0 dip=0 digest=%s\n", ok ? "ao486-ok" : "ao486-fail");
+	return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
 	snes = getenv("NP_SYSTEM") && !strcasecmp(getenv("NP_SYSTEM"), "snes");
@@ -610,6 +730,7 @@ int main(int argc, char **argv)
 	arcade = getenv("NP_SYSTEM") && !strcasecmp(getenv("NP_SYSTEM"), "arcade");
 	gba = getenv("NP_SYSTEM") && !strcasecmp(getenv("NP_SYSTEM"), "gba");
 	neogeo = getenv("NP_SYSTEM") && !strcasecmp(getenv("NP_SYSTEM"), "neogeo");
+	ao486 = getenv("NP_SYSTEM") && !strcasecmp(getenv("NP_SYSTEM"), "ao486");
 	two = gb2p && getenv("NP_TWO") != nullptr;
 	const char *sysdir = gb2p ? "GAMEBOY2P" : snes ? "SNES" : "NES", *ext = gb2p ? ".gb" : snes ? ".sfc" : ".nes";
 	if (argc == 4 && !strcmp(argv[1], "makerom")) { make_rom(argv[2], atoi(argv[3])); return 0; }
@@ -642,6 +763,7 @@ int main(int argc, char **argv)
 
 	if (arcade) return run_arcade(host, osd, want);
 	if (gba) return run_gba(host);
+	if (ao486) return run_ao486(host);
 	if (neogeo) return run_neogeo(host, want);
 
 	std::string game = std::string("game") + ext;

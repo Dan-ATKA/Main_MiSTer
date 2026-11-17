@@ -50,6 +50,7 @@
 
 #include "netplay.h"
 #include "ne2000.h"
+#include "eth_link.h"
 #include "netplay_proto.h"
 #include "netplay_session.h"
 
@@ -723,6 +724,7 @@ static bool              own_reload = false; // main thread only
 // the FPGA was loaded, armed before the ROM set loads.
 static std::atomic<bool> neo_prearm { false };   // main -> thread: keep CTRL enabled (session 0) with a heartbeat
 static std::atomic<bool> neo_armed { false };    // thread -> main: the core holds the machine (ARMED)
+static Mode              ao486_mode = M_OFF;     // main thread: the room's mode as last told to the thread
 static bool              neo_ran = false;        // main thread: a ROM set was loaded since this core was (the machine has run)
 static std::string       neo_pending;            // main thread: a ROM set to load once the core is up again
 
@@ -1315,6 +1317,153 @@ static void *gba_wireless_thread(void *)
 	if (udp) udp->leave();
 	delete udp;
 	shmem_unmap((void *)mem, RFU_MB_MAP);
+	return nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// ao486's network card in a room (SPEC.md 15.4): two MiSTers pair as the other
+// cores do (OSD Netplay Host or Join, peer= or the server's AO486 room, hole
+// punching, relay) and the card's Ethernet frames cross the pair. No lockstep
+// and no game: the room is a LAN. The window is the main thread's (ne2000.cpp);
+// the frames reach this thread through ne2000_room_take/give. A change of the
+// mode (the OSD or Network Off/On) comes as a new rom_seq.
+
+static void *lan_thread(void *)
+{
+	Udp *udp = nullptr;
+	EthLink *link = nullptr;
+	uint32_t seen = 0, restarts = 0;
+	Mode mode = M_OFF;
+	bool linked = false, lost_told = false, repair = false;
+	const char *told = nullptr;
+	uint64_t last_stats = 0;
+
+	while (!quit)
+	{
+		uint64_t now = now_ms();
+		uint32_t seq;
+		{
+			std::lock_guard<std::mutex> g(info_mtx);
+			seq = rom_seq;
+			if (seq != seen) mode = rom_mode;
+		}
+		// a new mode from the OSD, or the link lost: pair from the start. After
+		// 10 s of silence both sides do it (a new socket, the host a new room, the
+		// join asks for the open room again), so they find each other after one
+		// of them toggled its option or loaded the core again.
+		if (seq != seen || repair)
+		{
+			seen = seq;
+			repair = false;
+			delete link; link = nullptr;
+			if (udp) udp->leave();
+			delete udp; udp = nullptr;
+			lobby_host("");
+			linked = false;
+			told = nullptr;
+			restarts = 0;
+
+			bool ok = mode == M_HOST || mode == M_JOIN;
+			if (ok && mode == M_JOIN && !cfg.peer[0] && !cfg.server[0])
+			{
+				post_message("Netplay: Join needs peer= or server= in netplay.ini");
+				ok = false;
+			}
+			else if (ok && cfg.server[0])
+			{
+				ServerReg r {};
+				r.host = mode == M_HOST;
+				if (r.host) random_id(r.room, sizeof(r.room));
+				else snprintf(r.room, sizeof(r.room), "*");    // the open AO486 room (no game to match)
+				snprintf(r.core, sizeof(r.core), "%s", srv_core.c_str());
+				snprintf(r.game, sizeof(r.game), "LAN");
+				lobby_host(r.host ? r.room : "");
+				udp = new Udp();
+				if (!udp->open_server(cfg, r))
+				{
+					post_message("Netplay: cannot reach server (check server=)");
+					ok = false;
+				}
+			}
+			else if (ok)
+			{
+				udp = new Udp();
+				if (!udp->open_socket(cfg.port, mode == M_JOIN ? cfg.peer : nullptr))
+				{
+					post_message(mode == M_JOIN ? "Netplay: cannot reach peer (check peer=)" : "Netplay: cannot open port");
+					ok = false;
+				}
+			}
+			if (ok)
+			{
+				link = new EthLink(udp, random32());
+				if (!lost_told) post_message(mode == M_HOST ? "Netplay: waiting for player 2 (network card)" : "Netplay: connecting (network card)");
+			}
+			else
+			{
+				delete udp;
+				udp = nullptr;
+			}
+			if (!ok) lost_told = false;
+		}
+
+		if (udp)
+		{
+			udp->tick(now);
+			if (const char *n = udp->take_notice()) post_message(n);
+		}
+		if (link)
+		{
+			link->tick(now, [](const uint8_t *f, size_t n) { ne2000_room_give(f, n); });
+			uint8_t frame[EthLink::MAX_FRAME];
+			size_t len;
+			for (int i = 0; i < 64 && ne2000_room_take(frame, sizeof(frame), &len); i++) link->send(frame, len);
+
+			if (link->connected() && !linked)
+			{
+				linked = true;
+				lost_told = false;
+				char text[96];
+				if (udp->via_server())
+					snprintf(text, sizeof(text), "Netplay: network linked with %s (%s)", udp->peer_name(),
+					         udp->direct() ? "direct" : "through the server");
+				else snprintf(text, sizeof(text), "Netplay: network linked");
+				post_message(text);
+			}
+			if (linked && !link->connected()) linked = false;   // the other side started over: "linked" again once it is back
+			if (link->restarts() != restarts)
+			{
+				restarts = link->restarts();
+				post_message("Netplay: the other player started over");
+			}
+			if (link->refusal() && link->refusal() != told)
+			{
+				told = link->refusal();
+				post_message(told);
+			}
+			if (link->lost(now))
+			{
+				if (!lost_told) post_message("Netplay: connection lost");
+				lost_told = true;
+				repair = true;
+			}
+			if (now - last_stats >= 10000)
+			{
+				last_stats = now;
+				char text[160];
+				snprintf(text, sizeof(text), "network card: frames sent %u received %u dropped %u foreign %u %s%s",
+				         link->sent(), link->received(), link->dropped(), link->foreign(),
+				         udp->via_server() ? (udp->direct() ? "direct" : "via server") : "peer=",
+				         link->connected() ? "" : " (not linked)");
+				log_line(text);
+			}
+		}
+		usleep(500);
+	}
+
+	delete link;
+	if (udp) udp->leave();
+	delete udp;
 	return nullptr;
 }
 
@@ -2128,11 +2277,18 @@ static bool neogeo_has_netplay()
 	return confstr_any([](const char *p) { return strstr(p, ",Netplay,netplay.ini,") != nullptr; });
 }
 
+// ao486 with the network card and its OSD option "Netplay" (SPEC.md 15.4)
+static bool ao486_has_netplay()
+{
+	return confstr_any([](const char *p) { return strstr(p, "O[70:69],Netplay,netplay.ini,") != nullptr; });
+}
+
 static int netplay_system()
 {
 	const char *n = user_io_get_core_name();
 	if (!strcasecmp(n, "GBA") && gba_has_wireless()) return SYS_GBA;
 	if (!strcasecmp(n, "NEOGEO") && neogeo_has_netplay()) return SYS_NEOGEO;
+	if (!strcasecmp(n, "AO486") && ao486_has_netplay()) return SYS_AO486;
 	if (!strcasecmp(n, "NES")) return SYS_NES;
 	if (!strcasecmp(n, "SNES")) return SYS_SNES;
 	if (!strcasecmp(n, "GAMEBOY2P")) return SYS_GB2P;
@@ -2150,6 +2306,7 @@ static const char *osd_netplay_bits()
 	case SYS_ARCADE: return "[127:126]";
 	case SYS_GBA:    return "[46:45]";
 	case SYS_NEOGEO: return "[46:45]";
+	case SYS_AO486:  return "[70:69]";
 	default:         return "[89:88]";
 	}
 }
@@ -2748,7 +2905,8 @@ static void start_thread()
 	quit = false;
 	reload_req = false;
 	reload_done = false;
-	if (pthread_create(&thread, nullptr, core_sys == SYS_GBA ? gba_wireless_thread : netplay_thread, nullptr) == 0) thread_running = true;
+	void *(*fn)(void *) = core_sys == SYS_GBA ? gba_wireless_thread : core_sys == SYS_AO486 ? lan_thread : netplay_thread;
+	if (pthread_create(&thread, nullptr, fn, nullptr) == 0) thread_running = true;
 	else printf("netplay: cannot start thread\n");
 }
 
@@ -2771,13 +2929,26 @@ void netplay_start(void)
 	core_armed = true;
 	// arcade: no games from the server, no room folder (the games are MRA files, SPEC.md 12.5);
 	// Neo Geo: none either (ROM sets are folders and zips, SPEC.md 14)
-	if (cfg.server[0] && core_sys != SYS_ARCADE && core_sys != SYS_NEOGEO) server_games_start();
+	if (cfg.server[0] && core_sys != SYS_ARCADE && core_sys != SYS_NEOGEO && core_sys != SYS_AO486) server_games_start();
 	// Neo Geo: the core was loaded again for a session; its ROM set follows (netplay_poll)
 	neo_ran = false;
 	neo_prearm = false;
 	if (core_sys == SYS_NEOGEO) neo_pending = neo_pending_take();
 	// GBA: the adapter answers the game from the start, paired or not (SPEC.md 13.4)
 	if (core_sys == SYS_GBA && !thread_running) start_thread();
+	// ao486: the room follows the OSD from the start (netplay_poll), no game load;
+	// the thread starts from Off, whatever an earlier core left in rom_mode
+	ao486_mode = M_OFF;
+	if (core_sys == SYS_AO486)
+	{
+		{
+			std::lock_guard<std::mutex> g(info_mtx);
+			rom_mode = M_OFF;
+			rom_room.clear();
+			rom_seq++;
+		}
+		if (!thread_running) start_thread();
+	}
 }
 
 void netplay_stop(void)
@@ -2815,6 +2986,34 @@ void netplay_poll(void)
 		}
 	}
 	if (!thread_running && !core_armed) return;   // lobby messages come before any session
+
+	// ao486: the network card is in a room while Netplay is Host or Join and the
+	// card is on (SPEC.md 15.4); a change goes to the thread as a new rom_seq
+	if (core_armed && core_sys == SYS_AO486)
+	{
+		// Stepping from Off to Join passes Host: the choice counts once the OSD
+		// is closed, or after it has stood for 1.5 s with the OSD open (as arcade)
+		static int pend = -1;
+		static uint64_t pend_t = 0;
+		Mode m = current_mode();
+		if ((m != M_HOST && m != M_JOIN) || !user_io_status_get("[66]")) m = M_OFF;
+		if (m == ao486_mode) pend = -1;
+		else
+		{
+			uint64_t t = now_ms();
+			if ((int)m != pend) { pend = (int)m; pend_t = t; }
+			if (!user_io_osd_is_visible() || t - pend_t >= 1500)
+			{
+				pend = -1;
+				ao486_mode = m;
+				ne2000_room(m != M_OFF);
+				std::lock_guard<std::mutex> g(info_mtx);
+				rom_mode = m;
+				rom_room.clear();
+				rom_seq++;
+			}
+		}
+	}
 
 	// Neo Geo: the ROM set the core was loaded again for (SPEC.md 14.2)
 	if (core_armed && core_sys == SYS_NEOGEO && !neo_pending.empty())
