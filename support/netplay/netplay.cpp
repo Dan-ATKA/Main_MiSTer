@@ -389,6 +389,9 @@ public:
 	const char *peer_name() const { return peer_name_; }
 	bool direct() const { return direct_ok_; }
 	bool via_server() const { return server_; }
+	bool room_switch() const { return switch_; }
+	// an ao486 room with nobody else in it for ten seconds
+	bool alone(uint64_t now) const { return switch_ && room_count_ == 1 && now - t_alone_ > 10000; }
 	const char *room() const { return room_; }
 
 	void send(const uint8_t *buf, size_t len) override
@@ -488,9 +491,34 @@ private:
 				snprintf(room_, sizeof(room_), "%s", f[3].c_str());
 				build_reg();       // keep asking for this room, not "*" (another room with the game)
 			}
+			// an ao486 room (SPEC.md 15.6): the server is the switch and the other
+			// side of the link; no PEER, no hole punching
+			if (k >= 3 && f[2] == "switch" && !switch_)
+			{
+				switch_ = true;
+				snprintf(peer_name_, sizeof(peer_name_), "the room");
+			}
 			if (registered_) return;
 			registered_ = true;
 			if (host_) notice("Netplay: room open on the server");
+		}
+		else if (k >= 3 && f[0] == "ROOM" && switch_)
+		{
+			// who is in the ao486 room: "ROOM count names" (names from the server, cleaned)
+			int count = atoi(f[1].c_str());
+			char names[64];
+			size_t j = 0;
+			for (size_t i = 0; i < f[2].size() && j + 1 < sizeof(names); i++)
+			{
+				char c = f[2][i];
+				if (c >= 0x20 && c < 0x7f) names[j++] = c;
+			}
+			names[j] = 0;
+			if (count < 1 || count > 8) return;
+			if (count == 1 && room_count_ != 1) t_alone_ = now_ms();
+			room_count_ = count;
+			snprintf(text, sizeof(text), "Netplay: %d in the room: %s", count, names);
+			notice(text);
 		}
 		else if (k >= 2 && f[0] == "ERR")
 		{
@@ -564,6 +592,9 @@ private:
 	sockaddr_in cand_[2] {}, direct_ {};
 	int ncand_ = 0;
 	char token_[17] = {}, peer_name_[17] = {};
+	bool switch_ = false;                  // an ao486 room: the server is the switch
+	int room_count_ = 0;                   // members of the ao486 room (its last ROOM)
+	uint64_t t_alone_ = 0;
 	uint64_t t_punch_ = 0, t_punch_start_ = 0, t_direct_rx_ = 0;
 
 	char notice_[96] = {};
@@ -1337,6 +1368,7 @@ static void *lan_thread(void *)
 	bool linked = false, lost_told = false, repair = false;
 	const char *told = nullptr;
 	uint64_t last_stats = 0;
+	char host_room[9] = {};      // the host keeps its room while the core runs (ao486 rooms hold up to 8, SPEC.md 15.6)
 
 	while (!quit)
 	{
@@ -1373,7 +1405,8 @@ static void *lan_thread(void *)
 			{
 				ServerReg r {};
 				r.host = mode == M_HOST;
-				if (r.host) random_id(r.room, sizeof(r.room));
+				if (r.host && !host_room[0]) random_id(host_room, sizeof(host_room));
+				if (r.host) snprintf(r.room, sizeof(r.room), "%s", host_room);
 				else snprintf(r.room, sizeof(r.room), "*");    // the open AO486 room (no game to match)
 				snprintf(r.core, sizeof(r.core), "%s", srv_core.c_str());
 				snprintf(r.game, sizeof(r.game), "LAN");
@@ -1397,7 +1430,9 @@ static void *lan_thread(void *)
 			if (ok)
 			{
 				link = new EthLink(udp, random32());
-				if (!lost_told) post_message(mode == M_HOST ? "Netplay: waiting for player 2 (network card)" : "Netplay: connecting (network card)");
+				if (!lost_told)
+					post_message(mode == M_HOST ? (cfg.server[0] ? "Netplay: waiting for players (network card)" : "Netplay: waiting for player 2 (network card)")
+					                            : "Netplay: connecting (network card)");
 			}
 			else
 			{
@@ -1445,6 +1480,13 @@ static void *lan_thread(void *)
 			{
 				if (!lost_told) post_message("Netplay: connection lost");
 				lost_told = true;
+				repair = true;
+			}
+			// a join alone in an ao486 room (the host came back with another
+			// room after loading the core again): look for the open room again
+			if (mode == M_JOIN && udp->alone(now))
+			{
+				post_message("Netplay: alone in the room, looking again");
 				repair = true;
 			}
 			if (now - last_stats >= 10000)

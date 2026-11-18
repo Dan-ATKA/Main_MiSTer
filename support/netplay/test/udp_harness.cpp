@@ -631,16 +631,25 @@ static int run_gba(bool host)
 // and goes on receiving for 6 s more (through the server one side is linked a
 // few seconds after the other); the other side must get most of them, whole,
 // and nothing of its own.
-static std::vector<uint8_t> card_frame(bool host, uint16_t n)
+// NP_AO486_TAG (hex): this side's mark in its frames (host AA, join BB; a
+// third player CC, SPEC.md 15.6); NP_AO486_PLAYERS: how many are in the room.
+static std::vector<uint8_t> card_frame(uint8_t tag, uint16_t n)
 {
 	std::vector<uint8_t> f(64 + n % 1400);
-	for (size_t i = 0; i < f.size(); i++) f[i] = (uint8_t)(n * 13 + i * (host ? 3 : 5));
-	f[0] = host ? 0xAA : 0xBB;
+	for (size_t i = 0; i < f.size(); i++) f[i] = (uint8_t)(n * 13 + i * (tag % 7 + 2));
+	f[0] = tag;
 	f[1] = (uint8_t)(n >> 8); f[2] = (uint8_t)n;
 	return f;
 }
+static bool card_frame_ok(const std::vector<uint8_t> &f)
+{
+	return f.size() >= 3 && f == card_frame(f[0], (uint16_t)(f[1] << 8 | f[2]));
+}
 static int run_ao486(bool host)
 {
+	uint8_t tag = getenv("NP_AO486_TAG") ? (uint8_t)strtoul(getenv("NP_AO486_TAG"), nullptr, 16) : host ? 0xAA : 0xBB;
+	int players = getenv("NP_AO486_PLAYERS") ? atoi(getenv("NP_AO486_PLAYERS")) : 2;
+	int from_tag[256] = {};
 	netplay_start();
 	bool linked = false;
 	uint64_t t0 = now_ms();
@@ -659,15 +668,15 @@ static int run_ao486(bool host)
 		{
 			next = now_ms() + 20;
 			std::lock_guard<std::mutex> g(card_mtx);
-			card_out.push_back(card_frame(host, (uint16_t)sent++));
+			card_out.push_back(card_frame(tag, (uint16_t)sent++));
 		}
 		std::lock_guard<std::mutex> g(card_mtx);
 		while (!card_in.empty())
 		{
 			std::vector<uint8_t> &f = card_in.front();
-			if (f.size() >= 3 && f[0] == (host ? 0xAA : 0xBB)) mine++;
-			else if (f.size() < 3 || f != card_frame(!host, (uint16_t)(f[1] << 8 | f[2]))) bad++;
-			else { got++; per_s[(now_ms() - t_start) / 2000 < 5 ? (now_ms() - t_start) / 2000 : 5]++; }
+			if (f.size() >= 3 && f[0] == tag) mine++;
+			else if (!card_frame_ok(f)) bad++;
+			else { got++; from_tag[f[0]]++; per_s[(now_ms() - t_start) / 2000 < 5 ? (now_ms() - t_start) / 2000 : 5]++; }
 			card_in.pop_front();
 		}
 	}
@@ -682,17 +691,32 @@ static int run_ao486(bool host)
 		uint32_t back = osd_netplay;
 		size_t links0 = 0;
 		for (size_t p = 0; (p = osd_log.find("network linked", p)) != std::string::npos; p++) links0++;
-		if (me)
+		if (me && getenv("NP_AO486_RELOAD"))
+		{
+			// the core loaded again: Main's netplay starts over, the host with a
+			// new room; the join, alone in the old one, must find it (SPEC.md 15.6)
+			netplay_stop();
+			for (uint64_t t = now_ms(); now_ms() - t < 500; usleep(1000)) ;
+			netplay_start();
+		}
+		else if (me)
 		{
 			osd_netplay = 1;                              // Off
 			for (uint64_t t = now_ms(); now_ms() - t < 1000; usleep(1000)) netplay_poll();
 			osd_netplay = back;
 		}
-		relinked = false;
+		// through the server the room stays: the side that did not turn its
+		// option off keeps its link, the frames show it is together again
+		relinked = !me && getenv("NP_SERVER") != nullptr;
 		int n2 = 0;
 		uint64_t t0 = now_ms(), next = 0, until = t0 + 45000;
-		while (now_ms() < until)
+		// (in a switch room "linked" means linked with the server: the others
+		// may come later, so wait for their frames too, up to 45 s)
+		uint64_t t_enough = 0;   // keep sending a while after: the other side may have come later
+		for (;;)
 		{
+			if (!t_enough && got2 >= 40) t_enough = now_ms();
+			if (!(now_ms() < until || (got2 < 40 && now_ms() < t0 + 45000) || (t_enough && now_ms() < t_enough + 8000))) break;
 			netplay_poll();
 			usleep(1000);
 			size_t links = 0;
@@ -702,14 +726,14 @@ static int run_ao486(bool host)
 			{
 				next = now_ms() + 50;
 				std::lock_guard<std::mutex> g(card_mtx);
-				card_out.push_back(card_frame(host, (uint16_t)(10000 + n2++)));
+				card_out.push_back(card_frame(tag, (uint16_t)(10000 + n2++)));
 			}
 			std::lock_guard<std::mutex> g(card_mtx);
 			while (!card_in.empty())
 			{
 				std::vector<uint8_t> &f = card_in.front();
 				uint16_t n = f.size() >= 3 ? (uint16_t)(f[1] << 8 | f[2]) : 0;
-				if (f.size() >= 3 && f[0] != (host ? 0xAA : 0xBB) && n >= 10000 && f == card_frame(!host, n)) got2++;
+				if (f.size() >= 3 && f[0] != tag && n >= 10000 && card_frame_ok(f)) got2++;
 				card_in.pop_front();
 			}
 		}
@@ -717,8 +741,13 @@ static int run_ao486(bool host)
 	}
 	for (uint64_t t = now_ms(); now_ms() - t < 500; usleep(1000)) netplay_poll();
 	netplay_stop();
-	bool ok = linked && got >= 150 && bad == 0 && mine == 0 && relinked && (!getenv("NP_AO486_REPAIR") || got2 >= 40);
-	printf("[harness] ao486: linked %d, sent %d, got %d, damaged %d, own %d (per 2 s %d %d %d %d %d)\n", linked, sent, got, bad, mine, per_s[0], per_s[1], per_s[2], per_s[3], per_s[4]);
+	bool each = true;   // most of each other player's frames
+	int senders = 0;
+	for (int t = 0; t < 256; t++)
+		if (from_tag[t]) { senders++; if (from_tag[t] < 150) each = false; }
+	bool ok = linked && got >= 150 * (players - 1) && senders == players - 1 && each && bad == 0 && mine == 0 && relinked
+	          && (!getenv("NP_AO486_REPAIR") || got2 >= 40);
+	printf("[harness] ao486: linked %d, sent %d, got %d from %d players, damaged %d, own %d (per 2 s %d %d %d %d %d)\n", linked, sent, got, senders, bad, mine, per_s[0], per_s[1], per_s[2], per_s[3], per_s[4]);
 	printf("RESULT frames=0 stalls=0 reloads=0 dip=0 digest=%s\n", ok ? "ao486-ok" : "ao486-fail");
 	return ok ? 0 : 1;
 }

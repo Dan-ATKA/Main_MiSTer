@@ -42,17 +42,28 @@ fi
 sleep 0.3
 ${NP_NEO_SPLIT_JOIN:+env NP_NEO_SPLIT=1} "$bin" join "$tmp/join" "$frames" > "$tmp/join.log" 2>&1 &
 jp=$!
+# NP_AO486_PLAYERS=3: a third MiSTer joins the ao486 room (through the server, SPEC.md 15.6)
+tp=
+if [ "${NP_AO486_PLAYERS:-2}" -ge 3 ]; then
+	mkdir -p "$tmp/third"
+	sleep 0.3
+	NP_NAME=Third NP_AO486_TAG=CC "$bin" join "$tmp/third" "$frames" > "$tmp/third.log" 2>&1 &
+	tp=$!
+fi
 wait $hp; hr=$?
 wait $jp; jr=$?
+tr=0
+[ -n "$tp" ] && { wait $tp; tr=$?; }
 [ -n "$dp" ] && kill $dp 2>/dev/null
 
 h=$(grep RESULT "$tmp/host.log"); j=$(grep RESULT "$tmp/join.log")
 echo "host: $h"
 echo "join: $j"
 hd=${h##*digest=}; jd=${j##*digest=}
-label="udp${NP_SYSTEM:+ $NP_SYSTEM}${NP_TWO:+ (two games)}${NP_NEO_RAN:+ (host played first: core reload)}${NP_NEO_SPLIT_JOIN:+ (the join has the program in two files)}${NP_OSD:+ (OSD mode${NP_OSD_STEPS:+, stepping})}${NP_SERVER_BIN:+ (server${NP_MENU:+, room from the menu}${NP_INCORE:+, Join room in the core}${NP_DECOY:+, two rooms}${NP_AUTOJOIN:+, Join same game}${NP_DIRECT:+, direct=$NP_DIRECT}${NP_SAV:+, .sav})}${NP_GBA_RELOAD:+ ($NP_GBA_RELOAD loads the game again)}${NP_AO486_REPAIR:+ ($NP_AO486_REPAIR turns Netplay off and on)}"
+repair_what="turns Netplay off and on"; [ -n "${NP_AO486_RELOAD:-}" ] && repair_what="loads the core again"
+label="udp${NP_SYSTEM:+ $NP_SYSTEM}${NP_AO486_PLAYERS:+ ($NP_AO486_PLAYERS players)}${NP_TWO:+ (two games)}${NP_NEO_RAN:+ (host played first: core reload)}${NP_NEO_SPLIT_JOIN:+ (the join has the program in two files)}${NP_OSD:+ (OSD mode${NP_OSD_STEPS:+, stepping})}${NP_SERVER_BIN:+ (server${NP_MENU:+, room from the menu}${NP_INCORE:+, Join room in the core}${NP_DECOY:+, two rooms}${NP_AUTOJOIN:+, Join same game}${NP_DIRECT:+, direct=$NP_DIRECT}${NP_SAV:+, .sav})}${NP_GBA_RELOAD:+ ($NP_GBA_RELOAD loads the game again)}${NP_AO486_REPAIR:+ ($NP_AO486_REPAIR $repair_what)}"
 ok=0
-[ $hr -eq 0 ] && [ $jr -eq 0 ] && [ -n "$hd" ] && [ "$hd" = "$jd" ] && ok=1
+[ $hr -eq 0 ] && [ $jr -eq 0 ] && [ $tr -eq 0 ] && [ -n "$hd" ] && [ "$hd" = "$jd" ] && ok=1
 # GBA wireless adapter: both linked (and through the server: with the other's name)
 if [ $ok -eq 1 ] && [ "${NP_SYSTEM:-}" = gba ]; then
 	for side in host join; do
@@ -63,22 +74,24 @@ if [ $ok -eq 1 ] && [ "${NP_SYSTEM:-}" = gba ]; then
 		grep -q "linked with Par..Host" "$tmp/join.log" || { echo "join: name of host missing"; ok=0; }
 	fi
 fi
-# ao486's network card: both linked; through the server with the other's name and the right path
+# ao486's network card: all linked; through the server the room is a switch
+# (SPEC.md 15.6): linked with the room, never direct, the room's names
 if [ $ok -eq 1 ] && [ "${NP_SYSTEM:-}" = ao486 ]; then
-	for side in host join; do
+	sides="host join"; [ -n "$tp" ] && sides="host join third"
+	for side in $sides; do
 		grep -q "network linked" "$tmp/$side.log" || { echo "$side: not linked"; ok=0; }
 		grep "\[harness\] ao486" "$tmp/$side.log"
 		if [ -n "${NP_SERVER_BIN:-}" ]; then
-			if [ "${NP_DIRECT:-yes}" = no ]; then
-				grep -q "network linked with .*through the server" "$tmp/$side.log" || { echo "$side: not through the server"; ok=0; }
-			else
-				grep -q "direct connection to" "$tmp/$side.log" || { echo "$side: no direct path"; ok=0; }
-			fi
+			grep -q "network linked with the room (through the server)" "$tmp/$side.log" || { echo "$side: not linked with the room"; ok=0; }
+			grep -q "direct connection" "$tmp/$side.log" && { echo "$side: went direct in a switch room"; ok=0; }
 		fi
 	done
 	if [ -n "${NP_SERVER_BIN:-}" ]; then
-		grep -q "linked with Joinor" "$tmp/host.log" || { echo "host: name of join missing"; ok=0; }
-		grep -q "linked with Par..Host" "$tmp/join.log" || { echo "join: name of host missing"; ok=0; }
+		grep -q "in the room: .*Joinor" "$tmp/host.log" || { echo "host: name of join missing"; ok=0; }
+		grep -q "in the room: Par..Host" "$tmp/join.log" || { echo "join: name of host missing"; ok=0; }
+		if [ -n "$tp" ]; then
+			grep -q "3 in the room: Par..Host, Joinor, Third" "$tmp/host.log" || { echo "host: the third player not in the room's names"; ok=0; }
+		fi
 	fi
 fi
 # through a server: the path the session took, and the names
@@ -124,5 +137,5 @@ if [ $ok -eq 1 ]; then
 	exit 0
 fi
 echo "FAIL $label (logs in $tmp)"
-tail -n 20 "$tmp/host.log" "$tmp/join.log" ${NP_SERVER_BIN:+"$tmp/server.log"}
+tail -n 20 "$tmp/host.log" "$tmp/join.log" ${tp:+"$tmp/third.log"} ${NP_SERVER_BIN:+"$tmp/server.log"}
 exit 1
