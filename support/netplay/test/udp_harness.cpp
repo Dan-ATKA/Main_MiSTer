@@ -112,10 +112,11 @@ char *user_io_get_confstr(int index)
 static uint32_t osd_netplay = 0;            // NES [89:88], SNES [59:58], GB2P [47:46], arcade [127:126]: 0 = netplay.ini, 2 Host, 3 Join
 
 static bool osd_visible = false;            // NP_OSD_STEPS: the OSD is open while the option changes
+static uint32_t ao486_net = 1;              // ao486 OSD Network [66]; NP_AO486_NET_OFF=1: Off at the start
 char user_io_osd_is_visible() { return osd_visible; }
 uint32_t user_io_status_get(const char *opt, int)
 {
-	if (ao486) return !strcmp(opt, "[70:69]") ? osd_netplay : !strcmp(opt, "[66]") ? 1 : 0;   // Network On
+	if (ao486) return !strcmp(opt, "[70:69]") ? osd_netplay : !strcmp(opt, "[66]") ? ao486_net : 0;
 	if (!strcmp(opt, gba || neogeo ? "[46:45]" : arcade ? "[127:126]" : gb2p ? "[47:46]" : snes ? "[59:58]" : "[89:88]")) return osd_netplay;
 	if (arcade || neogeo) return 0;   // Neo Geo: AES, NTSC, UniBIOS, DIPs off
 	if (gb2p) return !strcmp(opt, "[6]") ? status6 : 0;
@@ -128,6 +129,7 @@ uint32_t user_io_status_get(const char *opt, int)
 void user_io_status_set(const char *opt, uint32_t value, int)
 {
 	if (gb2p && !strcmp(opt, "[6]")) status6 = value;
+	else if (ao486 && !strcmp(opt, "[66]") && value == 1 && !ao486_net) { ao486_net = 1; printf("[harness] ao486 Network turned On by netplay\n"); }
 	else { printf("[harness] unexpected status_set %s\n", opt); reloads += 100; }
 }
 
@@ -769,6 +771,7 @@ int main(int argc, char **argv)
 	workdir = argv[2];
 	// NP_OSD=1: netplay.ini says mode=off, the OSD "Netplay" option picks host/join
 	bool osd = getenv("NP_OSD") != nullptr;
+	if (getenv("NP_AO486_NET_OFF")) ao486_net = 0;
 	if (osd && !arcade) osd_netplay = host ? 2 : 3;   // arcade: set after the MRA, below
 	uint32_t want = (uint32_t)atoi(argv[3]);
 

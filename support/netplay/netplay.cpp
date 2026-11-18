@@ -756,6 +756,7 @@ static bool              own_reload = false; // main thread only
 static std::atomic<bool> neo_prearm { false };   // main -> thread: keep CTRL enabled (session 0) with a heartbeat
 static std::atomic<bool> neo_armed { false };    // thread -> main: the core holds the machine (ARMED)
 static Mode              ao486_mode = M_OFF;     // main thread: the room's mode as last told to the thread
+static Mode              ao486_choice = M_OFF;   // main thread: Netplay Host/Join/Off as chosen in the OSD (debounced)
 static bool              neo_ran = false;        // main thread: a ROM set was loaded since this core was (the machine has run)
 static std::string       neo_pending;            // main thread: a ROM set to load once the core is up again
 
@@ -2981,6 +2982,7 @@ void netplay_start(void)
 	// ao486: the room follows the OSD from the start (netplay_poll), no game load;
 	// the thread starts from Off, whatever an earlier core left in rom_mode
 	ao486_mode = M_OFF;
+	ao486_choice = M_OFF;
 	if (core_sys == SYS_AO486)
 	{
 		{
@@ -3038,8 +3040,8 @@ void netplay_poll(void)
 		static int pend = -1;
 		static uint64_t pend_t = 0;
 		Mode m = current_mode();
-		if ((m != M_HOST && m != M_JOIN) || !user_io_status_get("[66]")) m = M_OFF;
-		if (m == ao486_mode) pend = -1;
+		if (m != M_HOST && m != M_JOIN) m = M_OFF;
+		if (m == ao486_choice) pend = -1;
 		else
 		{
 			uint64_t t = now_ms();
@@ -3047,13 +3049,26 @@ void netplay_poll(void)
 			if (!user_io_osd_is_visible() || t - pend_t >= 1500)
 			{
 				pend = -1;
-				ao486_mode = m;
-				ne2000_room(m != M_OFF);
-				std::lock_guard<std::mutex> g(info_mtx);
-				rom_mode = m;
-				rom_room.clear();
-				rom_seq++;
+				ao486_choice = m;
+				// Host or Join with Network Off: the card is turned on, once, when
+				// the choice counts (one setting instead of two). Network turned
+				// Off by hand afterwards stays off, and the room with it.
+				if (m != M_OFF && !user_io_status_get("[66]"))
+				{
+					user_io_status_set("[66]", 1);
+					Info("Netplay: network card on.\nReset the PC (OSD Reset)\nso DOS finds it.", 4000);
+				}
 			}
+		}
+		Mode eff = user_io_status_get("[66]") ? ao486_choice : M_OFF;
+		if (eff != ao486_mode)
+		{
+			ao486_mode = eff;
+			ne2000_room(eff != M_OFF);
+			std::lock_guard<std::mutex> g(info_mtx);
+			rom_mode = eff;
+			rom_room.clear();
+			rom_seq++;
 		}
 	}
 

@@ -32,6 +32,7 @@ test: test_netplay test_rfu test_rfu_link test_ne2000 test_eth_link udp_harness
 	NP_SYSTEM=neogeo NP_BIOSSALT=7 NP_EXPECT="Different BIOS files" ./run_udp_test.sh
 	NP_SYSTEM=ao486 ./run_udp_test.sh
 	NP_SYSTEM=ao486 NP_OSD=1 ./run_udp_test.sh
+	NP_SYSTEM=ao486 NP_OSD=1 NP_AO486_NET_OFF=1 ./run_udp_test.sh
 	NP_SYSTEM=ao486 NP_OSD=1 NP_AO486_REPAIR=join ./run_udp_test.sh
 	@srv=../../../../server/build/netplay-server-linux-amd64; \
 	if [ -x $$srv ]; then srv=$$(cd $$(dirname $$srv) && pwd)/$$(basename $$srv); \
